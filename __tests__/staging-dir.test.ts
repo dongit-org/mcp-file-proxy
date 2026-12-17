@@ -1,11 +1,13 @@
-import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import {
   chmodSync, closeSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync,
-  renameSync, rmSync, statSync, symlinkSync, truncateSync, writeFileSync,
+  renameSync, rmSync, statSync, symlinkSync, truncateSync, utimesSync, writeFileSync,
 } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import { DEFAULT_MAX_FILE_BYTES, StagingDir, defaultStagingDir } from "../src/staging-dir.js";
+import {
+  DEFAULT_MAX_FILE_BYTES, STALE_FILE_AGE_MS, StagingDir, defaultStagingDir, scheduleStaleCleanup,
+} from "../src/staging-dir.js";
 
 const posix = process.platform !== "win32";
 
@@ -203,6 +205,97 @@ describe("StagingDir.remove", () => {
     symlinkSync(root, staging.path);
 
     expect(() => staging.remove(file)).toThrow("is not a directory");
+    expect(existsSync(secret)).toBe(true);
+  });
+});
+
+describe("StagingDir.removeStale", () => {
+  const later = (ms: number) => Date.now() + ms;
+
+  it("deletes files older than 24 hours and keeps newer ones", () => {
+    writeFileSync(join(staging.path, "old.txt"), "x");
+
+    expect(staging.removeStale(STALE_FILE_AGE_MS, later(STALE_FILE_AGE_MS - 60_000))).toEqual([]);
+    expect(existsSync(join(staging.path, "old.txt"))).toBe(true);
+
+    expect(staging.removeStale(STALE_FILE_AGE_MS, later(STALE_FILE_AGE_MS + 60_000))).toEqual(["old.txt"]);
+    expect(existsSync(join(staging.path, "old.txt"))).toBe(false);
+  });
+
+  it("measures age from when the file was put there, not its copied modification time", () => {
+    const path = join(staging.path, "copied-with-p.txt");
+    writeFileSync(path, "x");
+    // `cp -p` keeps the original's access and modification times, here ten
+    // days old. The change time can't be set this way: the system sets it
+    // to now, when the file arrives (and again on this utimes call).
+    const tenDaysAgo = new Date(Date.now() - 10 * STALE_FILE_AGE_MS);
+    utimesSync(path, /* atime */ tenDaysAgo, /* mtime */ tenDaysAgo);
+    const changed = statSync(path).ctimeMs;
+
+    // Old by access and modification time, but not by change time: kept.
+    expect(staging.removeStale(STALE_FILE_AGE_MS, changed + STALE_FILE_AGE_MS - 60_000)).toEqual([]);
+    // Once the change time is 24 hours old: deleted.
+    expect(staging.removeStale(STALE_FILE_AGE_MS, changed + STALE_FILE_AGE_MS + 60_000))
+      .toEqual(["copied-with-p.txt"]);
+  });
+
+  it.runIf(posix)("deletes a left-over link itself, never what it points to", () => {
+    symlinkSync(secret, join(staging.path, "key"));
+
+    expect(staging.removeStale(STALE_FILE_AGE_MS, later(2 * STALE_FILE_AGE_MS))).toEqual(["key"]);
+    expect(readFileSync(secret, "utf8")).toBe("PRIVATE KEY");
+  });
+
+  it("leaves subdirectories and their contents alone", () => {
+    mkdirSync(join(staging.path, "folder"));
+    writeFileSync(join(staging.path, "folder", "inside.txt"), "x");
+
+    expect(staging.removeStale(STALE_FILE_AGE_MS, later(2 * STALE_FILE_AGE_MS))).toEqual([]);
+    expect(existsSync(join(staging.path, "folder", "inside.txt"))).toBe(true);
+  });
+
+  it.runIf(posix)("deletes nothing after the directory is swapped for a link to elsewhere", () => {
+    rmSync(staging.path, { recursive: true });
+    symlinkSync(root, staging.path);
+
+    expect(() => staging.removeStale(STALE_FILE_AGE_MS, later(2 * STALE_FILE_AGE_MS)))
+      .toThrow("is not a directory");
+    expect(existsSync(secret)).toBe(true);
+  });
+});
+
+describe("scheduleStaleCleanup", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
+
+  it("cleans up straight away and then every hour", () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval", "Date"] });
+    writeFileSync(join(staging.path, "first.txt"), "x");
+
+    vi.setSystemTime(Date.now() + STALE_FILE_AGE_MS + 60_000);
+    const timer = scheduleStaleCleanup(staging);
+    expect(existsSync(join(staging.path, "first.txt"))).toBe(false);
+
+    writeFileSync(join(staging.path, "second.txt"), "x");
+    vi.setSystemTime(Date.now() + STALE_FILE_AGE_MS + 60_000);
+    vi.advanceTimersByTime(60 * 60 * 1000);
+    expect(existsSync(join(staging.path, "second.txt"))).toBe(false);
+
+    clearInterval(timer);
+  });
+
+  it.runIf(posix)("logs a problem instead of throwing, so the proxy keeps running", () => {
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+    rmSync(staging.path, { recursive: true });
+    symlinkSync(root, staging.path);
+
+    const timer = scheduleStaleCleanup(staging);
+    clearInterval(timer);
+
+    expect(log).toHaveBeenCalledWith(`Could not clean up ${staging.path}:`, expect.any(Error));
     expect(existsSync(secret)).toBe(true);
   });
 });

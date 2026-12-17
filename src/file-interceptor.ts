@@ -75,7 +75,8 @@ export function registerToolSchema(tool: ToolSchema, stagingPath: string): void 
  */
 export function fileParamInstruction(stagingPath: string): string {
   return `Copy the file into ${stagingPath} first, then give its file name here. `
-    + "Files anywhere else are not read. The copy is deleted after a successful upload.";
+    + "Files anywhere else are not read. The copy is deleted after a successful upload; "
+    + "copies left behind are deleted after 24 hours.";
 }
 
 export function clearSchemaCache(): void {

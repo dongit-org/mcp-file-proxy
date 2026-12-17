@@ -4,6 +4,7 @@ import { createRequire } from "node:module";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { loadConfig } from "./config.js";
 import { createProxyServer } from "./proxy.js";
+import { scheduleStaleCleanup } from "./staging-dir.js";
 
 const require = createRequire(import.meta.url);
 const { name, version } = require("../package.json") as { name: string; version: string };
@@ -20,7 +21,8 @@ async function main(): Promise<void> {
     process.env.NODE_TLS_REJECT_UNAUTHORIZED = "0";
   }
 
-  const { server, remoteClient } = await createProxyServer(config, { name, version });
+  const { server, remoteClient, staging } = await createProxyServer(config, { name, version });
+  scheduleStaleCleanup(staging);
   const transport = new StdioServerTransport();
 
   await server.connect(transport);

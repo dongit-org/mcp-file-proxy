@@ -1,4 +1,7 @@
-import { constants, closeSync, fstatSync, lstatSync, mkdirSync, openSync, readlinkSync, realpathSync, unlinkSync } from "node:fs";
+import {
+  constants, closeSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readlinkSync,
+  realpathSync, unlinkSync,
+} from "node:fs";
 import type { Stats } from "node:fs";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { tmpdir } from "node:os";
@@ -20,6 +23,16 @@ export function defaultStagingDir(): string {
  */
 export const DEFAULT_MAX_FILE_BYTES = 250_000 * 1024;
 
+/**
+ * How long a file may stay in the staging directory before it is treated as
+ * left over (by a failed or interrupted upload, or one never made) and
+ * deleted: 24 hours.
+ */
+export const STALE_FILE_AGE_MS = 24 * 60 * 60 * 1000;
+
+/** How often the proxy looks for left-over files: every hour. */
+export const STALE_CHECK_INTERVAL_MS = 60 * 60 * 1000;
+
 /** A file in the staging directory, opened for reading. */
 export interface StagedFile {
   /** The file name inside the staging directory. */
@@ -40,6 +53,7 @@ export interface StagedFile {
  * copies the file into this directory with its own tools, so whatever the
  * agent's host enforces (sandbox, permission rules, prompts) applies to that
  * copy. The proxy then reads the file from here and deletes it after upload.
+ * Files left behind are deleted after 24 hours.
  *
  * Because creating a link needs no read access to its target, the directory
  * must not let a link stand in for a copy: names are bare file names,
@@ -159,11 +173,66 @@ export class StagingDir {
    * @param file - The file returned by {@link openFile}.
    */
   remove(file: StagedFile): void {
+    this.inPinnedDirectory((dir) => {
+      const filePath = join(dir, file.name);
+      const stats = lstatSync(filePath, { throwIfNoEntry: false });
+      if (stats?.isFile() && stats.dev === file.dev && stats.ino === file.ino) {
+        unlinkSync(filePath);
+      }
+    });
+  }
+
+  /**
+   * Deletes files that have been in the directory for longer than
+   * `maxAgeMs`, left over by failed or interrupted uploads. Age is measured
+   * from the file's change time, which is set when the file is put here and
+   * cannot be backdated (unlike the modification time, which `cp -p` copies).
+   * Only the top level is checked: subdirectories are left alone, and a link
+   * is deleted itself, never what it points to.
+   * @param maxAgeMs - How old a file must be to be deleted.
+   * @param now - The current time, in milliseconds since the epoch.
+   * @returns The names of the deleted files.
+   */
+  removeStale(maxAgeMs: number = STALE_FILE_AGE_MS, now: number = Date.now()): string[] {
+    return this.inPinnedDirectory((dir) => {
+      const removed: string[] = [];
+      for (const name of readdirSync(dir)) {
+        const entry = join(dir, name);
+        const stats = lstatSync(entry, { throwIfNoEntry: false });
+        if (!stats || stats.isDirectory() || now - stats.ctimeMs < maxAgeMs) {
+          continue;
+        }
+        unlinkSync(entry);
+        removed.push(name);
+      }
+      return removed;
+    });
+  }
+
+  /**
+   * Runs `action` with a path to this directory that a swap cannot redirect,
+   * so a delete never lands in some other directory.
+   *
+   * On Linux the directory is opened once and reached through
+   * /proc/self/fd, which keeps pointing at the opened directory even if its
+   * path is swapped for a link to somewhere else. Elsewhere the directory is
+   * checked first and reached by its path.
+   */
+  private inPinnedDirectory<T>(action: (dir: string) => T): T {
     this.checkUnchanged();
-    const filePath = join(this.path, file.name);
-    const stats = lstatSync(filePath, { throwIfNoEntry: false });
-    if (stats?.isFile() && stats.dev === file.dev && stats.ino === file.ino) {
-      unlinkSync(filePath);
+    if (!existsSync("/proc/self/fd")) {
+      return action(this.path);
+    }
+
+    const fd = openSync(this.path, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
+    try {
+      const stats = fstatSync(fd);
+      if (stats.dev !== this.dev || stats.ino !== this.ino) {
+        throw new Error(`Staging directory ${this.path} was replaced`);
+      }
+      return action(`/proc/self/fd/${fd}`);
+    } finally {
+      closeSync(fd);
     }
   }
 
@@ -191,6 +260,29 @@ export class StagingDir {
       throw new Error(`"${basename(expected)}" does not resolve to a file inside ${this.path}`);
     }
   }
+}
+
+/**
+ * Deletes left-over files from the staging directory now, then every hour.
+ * Problems are logged, never thrown, so cleanup cannot stop the proxy. The
+ * timer does not keep the process alive.
+ * @param staging - The staging directory to clean.
+ * @returns The timer, which can be passed to `clearInterval`.
+ */
+export function scheduleStaleCleanup(staging: StagingDir): NodeJS.Timeout {
+  const clean = (): void => {
+    try {
+      const removed = staging.removeStale();
+      if (removed.length > 0) {
+        console.error(`Deleted ${removed.length} left-over file(s) older than 24 hours from ${staging.path}`);
+      }
+    } catch (error: unknown) {
+      console.error(`Could not clean up ${staging.path}:`, error);
+    }
+  };
+
+  clean();
+  return setInterval(clean, STALE_CHECK_INTERVAL_MS).unref();
 }
 
 /** Formats a byte count for messages, in units of 1024. */

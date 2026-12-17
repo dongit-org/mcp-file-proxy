@@ -13,7 +13,7 @@ The proxy inspects each tool's `inputSchema` when it receives a `tools/list` res
 with `"format": "binary"` is treated as a file parameter. To send a file, the agent first copies it into the proxy's
 **staging directory**, then gives its file name as the parameter value. The proxy reads the file from there,
 base64-encodes it and forwards it. Once the remote server accepts the call, the proxy deletes the copy. If the tool
-reports an error, the copy is kept so the agent can retry. Values that are already base64-encoded are passed through
+reports an error, the copy is kept so the agent can retry. Copies left behind are deleted after 24 hours. Values that are already base64-encoded are passed through
 unchanged.
 
 To mark a parameter as binary on your server, set `format` to `"binary"` in the tool's input schema:
@@ -52,20 +52,9 @@ cannot reach a file the agent could not reach itself. The agent copies the file 
 host enforces applies to that copy: sandboxing, permission rules or approval prompts. A file the agent is not allowed
 to read cannot be copied in, and so cannot be uploaded.
 
-By default the staging directory is `mcp-file-proxy-files-<uid>` in the system temp directory, created with mode `0700`.
-Set `MCP_FILE_DIR` to use another folder. The proxy refuses to start if the folder is a symbolic link, belongs to
-another user, or is writable by other users.
-
-Because a link can be made to a file without reading it, the proxy refuses anything that is not a plain copy:
-
-- the value must be a bare file name (or an absolute path directly inside the staging directory);
-- symbolic links and hard links are refused;
-- the staging directory is checked on every call, and a call fails if it was replaced or loosened;
-- on Linux, the proxy confirms through `/proc` that the file it opened is inside the staging directory.
-
-Files larger than the upload limit are refused before they are read. The limit defaults to 250000 kilobytes
-(256,000,000 bytes); set `MCP_FILE_MAX_KB` to change it. The proxy reads no more than the size the file had when it
-was checked, so a file that keeps growing cannot get past the limit.
+By default the staging directory is `mcp-file-proxy-files-<uid>` in the system temp directory. Set `MCP_FILE_DIR` to use
+another folder; it must belong to you and must not be writable by other users. Files must be copied in: links are not
+accepted.
 
 Things to keep in mind:
 
@@ -76,6 +65,17 @@ Things to keep in mind:
   directory yourself, then ask the agent to upload it by name.
 - **Files on Windows drives under WSL** (`/mnt/c/...`) usually report permissions that the proxy refuses. Keep the
   staging directory on the Linux file system.
+
+### Cleanup
+
+Copies can be left behind when an upload fails or is interrupted, or when the agent never makes the upload. When the
+proxy starts, and every hour after that, it deletes files that have been in the staging directory for more than 24
+hours. Subdirectories are left alone.
+
+### Size limit
+
+Files larger than the upload limit are refused. The limit defaults to 250000 kilobytes (256,000,000 bytes); set
+`MCP_FILE_MAX_KB` to change it.
 
 ## Configuration
 
