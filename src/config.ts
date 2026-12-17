@@ -1,3 +1,5 @@
+import { defaultStagingDir } from "./staging-dir.js";
+
 export interface TlsConfig {
   /** Path to the PEM-encoded client certificate presented for mutual TLS. */
   certPath?: string;
@@ -14,6 +16,10 @@ export interface ProxyConfig {
   headers: Record<string, string>;
   acceptInsecureCerts: boolean;
   tls?: TlsConfig;
+  /** The staging directory: the only place files are uploaded from. */
+  fileDir: string;
+  /** The largest file to upload, in bytes. Defaults to 250000 kilobytes. */
+  maxFileBytes?: number;
 }
 
 /**
@@ -23,7 +29,8 @@ export interface ProxyConfig {
  * @param argv - CLI argument list. Defaults to `process.argv`.
  * @returns The parsed {@link ProxyConfig}.
  * @throws If `MCP_URL` is missing or invalid, if `MCP_HEADERS` is malformed,
- *   or if the mutual-TLS variables are set inconsistently.
+ *   if `MCP_FILE_MAX_KB` is not a positive whole number, or if the mutual-TLS
+ *   variables are set inconsistently.
  */
 export function loadConfig(
   env: Record<string, string | undefined> = process.env,
@@ -79,10 +86,21 @@ export function loadConfig(
     ? { certPath, keyPath, keyPassphrase, caPath }
     : undefined;
 
+  let maxFileBytes: number | undefined;
+  const maxKb = env.MCP_FILE_MAX_KB;
+  if (maxKb) {
+    if (!/^[1-9]\d*$/.test(maxKb.trim())) {
+      throw new Error(`MCP_FILE_MAX_KB must be a positive whole number of kilobytes: ${maxKb}`);
+    }
+    maxFileBytes = Number(maxKb.trim()) * 1024;
+  }
+
   return {
     url,
     headers,
     acceptInsecureCerts,
     tls,
+    fileDir: env.MCP_FILE_DIR || defaultStagingDir(),
+    maxFileBytes,
   };
 }

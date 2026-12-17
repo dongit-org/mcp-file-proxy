@@ -27,6 +27,7 @@ function makeConfig(overrides: Partial<ProxyConfig>): ProxyConfig {
     url: baseUrl,
     headers: {},
     acceptInsecureCerts: false,
+    fileDir: "",
     ...overrides,
   };
 }

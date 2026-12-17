@@ -1,23 +1,34 @@
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
-import { writeFileSync, mkdirSync, rmSync } from "node:fs";
+import { appendFileSync, writeFileSync, mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import {
-  registerToolSchema,
-  interceptFileArguments,
+  registerToolSchema as register,
+  interceptFileArguments as intercept,
   clearSchemaCache,
   getCachedFileParams,
+  fileParamInstruction,
+  streamStagedFile,
 } from "../src/file-interceptor.js";
+import { StagingDir } from "../src/staging-dir.js";
 
-const TEST_DIR = join(tmpdir(), "mcp-file-proxy-test");
+let ROOT: string;
+let TEST_DIR: string;
+let staging: StagingDir;
+
+const registerToolSchema = (tool: Parameters<typeof register>[0]) => register(tool, staging.path);
+const interceptFileArguments = async (name: string, args: Record<string, unknown>) =>
+  (await intercept(name, args, staging)).args;
 
 beforeEach(() => {
   clearSchemaCache();
-  mkdirSync(TEST_DIR, { recursive: true });
+  ROOT = mkdtempSync(join(tmpdir(), "mcp-file-proxy-test-"));
+  staging = StagingDir.open(join(ROOT, "staging"));
+  TEST_DIR = staging.path;
 });
 
 afterEach(() => {
-  rmSync(TEST_DIR, { recursive: true, force: true });
+  rmSync(ROOT, { recursive: true, force: true });
 });
 
 describe("registerToolSchema", () => {
@@ -77,6 +88,19 @@ describe("registerToolSchema", () => {
     });
 
     expect(getCachedFileParams("empty-props")).toBeUndefined();
+  });
+
+  it("tells the agent to copy files into the staging directory", () => {
+    const schema = {
+      name: "upload-doc",
+      inputSchema: { properties: { file: { format: "binary", description: "The document" } } },
+    };
+
+    registerToolSchema(schema);
+
+    expect(schema.inputSchema.properties.file.description)
+      .toBe(`${fileParamInstruction(TEST_DIR)} The document`);
+    expect(fileParamInstruction(TEST_DIR)).toContain(`Copy the file into ${TEST_DIR}`);
   });
 
   it("strips file_name siblings from the schema and required array", () => {
@@ -140,6 +164,64 @@ describe("interceptFileArguments", () => {
     expect(result.name).toBe("my-doc");
   });
 
+  it("accepts a bare file name in the staging directory", async () => {
+    writeFileSync(join(TEST_DIR, "report.pdf"), "hello world");
+    registerToolSchema({ name: "upload", inputSchema: { properties: { file: { format: "binary" } } } });
+
+    const result = await interceptFileArguments("upload", { file: "report.pdf" });
+
+    expect(Buffer.from(result.file as string, "base64").toString()).toBe("hello world");
+  });
+
+  it("refuses a file outside the staging directory, and says where to copy it", async () => {
+    const outside = join(ROOT, "secret.txt");
+    writeFileSync(outside, "secret");
+    registerToolSchema({ name: "upload", inputSchema: { properties: { file: { format: "binary" } } } });
+
+    await expect(interceptFileArguments("upload", { file: outside }))
+      .rejects.toThrow(`is outside the staging directory. Copy it into ${TEST_DIR}`);
+  });
+
+  it("refuses a relative path that climbs out of the staging directory", async () => {
+    writeFileSync(join(ROOT, "secret.txt"), "secret");
+    registerToolSchema({ name: "upload", inputSchema: { properties: { file: { format: "binary" } } } });
+
+    await expect(interceptFileArguments("upload", { file: "../secret.txt" }))
+      .rejects.toThrow("is not a file in");
+  });
+
+  it("passes through long base64 values that cannot be file names", async () => {
+    const base64 = Buffer.alloc(3000, 7).toString("base64");
+    registerToolSchema({ name: "upload", inputSchema: { properties: { file: { format: "binary" } } } });
+
+    expect((await interceptFileArguments("upload", { file: base64 })).file).toBe(base64);
+  });
+
+  it("uploads an empty file as an empty string", async () => {
+    writeFileSync(join(TEST_DIR, "empty.txt"), "");
+    registerToolSchema({ name: "upload", inputSchema: { properties: { file: { format: "binary" } } } });
+
+    expect((await interceptFileArguments("upload", { file: "empty.txt" })).file).toBe("");
+  });
+
+  it("reads no more than the size the file had when it was checked", async () => {
+    const path = join(TEST_DIR, "growing.txt");
+    writeFileSync(path, "checked");
+    const file = staging.openFile("growing.txt")!;
+    appendFileSync(path, " and grown afterwards");
+
+    expect(Buffer.from(await streamStagedFile(file), "base64").toString()).toBe("checked");
+  });
+
+  it("returns the staged files it read, so they can be deleted after upload", async () => {
+    writeFileSync(join(TEST_DIR, "a.txt"), "a");
+    registerToolSchema({ name: "upload", inputSchema: { properties: { file: { format: "binary" } } } });
+
+    const { files } = await intercept("upload", { file: "a.txt" }, staging);
+
+    expect(files.map((f) => f.name)).toEqual(["a.txt"]);
+  });
+
   it("throws for invalid file paths", async () => {
     registerToolSchema({
       name: "upload",
@@ -152,7 +234,7 @@ describe("interceptFileArguments", () => {
 
     await expect(
       interceptFileArguments("upload", { file: "/nonexistent/path.txt" }),
-    ).rejects.toThrow("is not a valid file path or base64-encoded string");
+    ).rejects.toThrow("is not a file in");
   });
 
   it("passes through when tool has no cached file params", async () => {

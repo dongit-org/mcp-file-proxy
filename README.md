@@ -10,9 +10,11 @@ files from disk, streams them as base64, and forwards the encoded data to the re
 ## How file detection works
 
 The proxy inspects each tool's `inputSchema` when it receives a `tools/list` response from the remote server. Any parameter
-with `"format": "binary"` is treated as a file parameter. When that tool is called, the proxy checks if the argument value
-is a local file path, and if that's the case, it reads and base64-encodes the file before forwarding. Values that are already
-base64-encoded are passed through unchanged.
+with `"format": "binary"` is treated as a file parameter. To send a file, the agent first copies it into the proxy's
+**staging directory**, then gives its file name as the parameter value. The proxy reads the file from there,
+base64-encodes it and forwards it. Once the remote server accepts the call, the proxy deletes the copy. If the tool
+reports an error, the copy is kept so the agent can retry. Values that are already base64-encoded are passed through
+unchanged.
 
 To mark a parameter as binary on your server, set `format` to `"binary"` in the tool's input schema:
 
@@ -36,11 +38,44 @@ To mark a parameter as binary on your server, set `format` to `"binary"` in the 
 }
 ```
 
-The proxy will prepend "Provide a file path." to the description of binary parameters so the client knows to supply a path.
+The proxy prepends an instruction to the description of binary parameters, telling the agent to copy the file into the
+staging directory and give its name.
 
 If an optional `<param>_name` string parameter is declared alongside a binary param (e.g. `file_name` next to `file`), the
-proxy hides it from the client and auto-fills it with the file's basename on each call, so the server can store the
+proxy hides it from the client and auto-fills it with the file's name on each call, so the server can store the
 original filename.
+
+## The staging directory
+
+The proxy only reads files from the staging directory. It never reads a path the agent names anywhere else, so it
+cannot reach a file the agent could not reach itself. The agent copies the file in with its own tools, and whatever its
+host enforces applies to that copy: sandboxing, permission rules or approval prompts. A file the agent is not allowed
+to read cannot be copied in, and so cannot be uploaded.
+
+By default the staging directory is `mcp-file-proxy-files-<uid>` in the system temp directory, created with mode `0700`.
+Set `MCP_FILE_DIR` to use another folder. The proxy refuses to start if the folder is a symbolic link, belongs to
+another user, or is writable by other users.
+
+Because a link can be made to a file without reading it, the proxy refuses anything that is not a plain copy:
+
+- the value must be a bare file name (or an absolute path directly inside the staging directory);
+- symbolic links and hard links are refused;
+- the staging directory is checked on every call, and a call fails if it was replaced or loosened;
+- on Linux, the proxy confirms through `/proc` that the file it opened is inside the staging directory.
+
+Files larger than the upload limit are refused before they are read. The limit defaults to 250000 kilobytes
+(256,000,000 bytes); set `MCP_FILE_MAX_KB` to change it. The proxy reads no more than the size the file had when it
+was checked, so a file that keeps growing cannot get past the limit.
+
+Things to keep in mind:
+
+- **Sandboxed agents** may only be allowed to write inside their project folder. If the agent cannot copy into the
+  staging directory, either allow it to write there or set `MCP_FILE_DIR` to a folder it may write to, such as one
+  inside the project (and add that folder to `.gitignore`).
+- **Clients without file tools**, such as Claude Desktop, cannot copy files themselves. Put the file in the staging
+  directory yourself, then ask the agent to upload it by name.
+- **Files on Windows drives under WSL** (`/mnt/c/...`) usually report permissions that the proxy refuses. Keep the
+  staging directory on the Linux file system.
 
 ## Configuration
 
@@ -71,6 +106,8 @@ Add to your MCP client config:
 | `MCP_CLIENT_KEY`            | No       | Path to the PEM private key for the client certificate                      |
 | `MCP_CLIENT_KEY_PASSPHRASE` | No       | Passphrase for the client key, if the key file is encrypted                 |
 | `MCP_CA_CERT`               | No       | Path to a PEM CA bundle used to verify the server certificate               |
+| `MCP_FILE_DIR`              | No       | Staging directory to upload files from (default: per-user temp folder)      |
+| `MCP_FILE_MAX_KB`           | No       | Largest file to upload, in kilobytes of 1024 bytes (default: 250000)        |
 
 ### Flags
 

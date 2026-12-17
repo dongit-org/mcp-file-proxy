@@ -1,6 +1,8 @@
 import { describe, it, expect, beforeAll, afterAll } from "vitest";
 import { createServer, type Server as HttpsServer } from "node:https";
-import { readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { join } from "node:path";
+import { tmpdir } from "node:os";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
@@ -15,6 +17,9 @@ let savedRejectUnauthorized: string | undefined;
 let lastAuthorization: string | undefined;
 
 const testPkg = { name: "test-proxy", version: "0.0.0" };
+const stagingRoot = mkdtempSync(join(tmpdir(), "mcp-file-proxy-mtls-test-"));
+const fileDir = join(stagingRoot, "staging");
+afterAll(() => rmSync(stagingRoot, { recursive: true, force: true }));
 
 /**
  * Serves a minimal MCP server over HTTPS with a required client certificate,
@@ -104,6 +109,7 @@ describe("createProxyServer against an mTLS remote", () => {
       url: mcpUrl,
       headers: {},
       acceptInsecureCerts: false,
+      fileDir,
       tls: {
         certPath: pki!.clientCert,
         keyPath: pki!.clientKey,
@@ -128,6 +134,7 @@ describe("createProxyServer against an mTLS remote", () => {
       url: mcpUrl,
       headers: { Authorization: "Bearer test-token" },
       acceptInsecureCerts: false,
+      fileDir,
       tls: {
         certPath: pki!.clientCert,
         keyPath: pki!.clientKey,
@@ -149,6 +156,7 @@ describe("createProxyServer against an mTLS remote", () => {
       url: mcpUrl,
       headers: {},
       acceptInsecureCerts: false,
+      fileDir,
       tls: { caPath: pki!.caCert },
     };
 

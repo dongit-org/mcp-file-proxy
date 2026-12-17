@@ -1,5 +1,6 @@
 import { describe, it, expect } from "vitest";
 import { loadConfig } from "../src/config.js";
+import { defaultStagingDir } from "../src/staging-dir.js";
 
 describe("loadConfig", () => {
   const validEnv = {
@@ -13,6 +14,27 @@ describe("loadConfig", () => {
     expect(config.url).toBe("https://example.com/mcp");
     expect(config.headers).toEqual({ Authorization: "Bearer test-token-123", "X-Custom": "value" });
     expect(config.acceptInsecureCerts).toBe(false);
+  });
+
+  it("uses the per-user temp folder as the staging directory by default", () => {
+    expect(loadConfig(validEnv).fileDir).toBe(defaultStagingDir());
+  });
+
+  it("reads the staging directory from MCP_FILE_DIR", () => {
+    expect(loadConfig({ ...validEnv, MCP_FILE_DIR: "/srv/uploads" }).fileDir).toBe("/srv/uploads");
+  });
+
+  it("leaves the upload limit to its default when MCP_FILE_MAX_KB is unset", () => {
+    expect(loadConfig(validEnv).maxFileBytes).toBeUndefined();
+  });
+
+  it("reads the upload limit in kilobytes from MCP_FILE_MAX_KB", () => {
+    expect(loadConfig({ ...validEnv, MCP_FILE_MAX_KB: "10240" }).maxFileBytes).toBe(10_485_760);
+  });
+
+  it.each(["0", "-5", "1.5", "10MB", "abc"])("throws when MCP_FILE_MAX_KB is %j", (value) => {
+    expect(() => loadConfig({ ...validEnv, MCP_FILE_MAX_KB: value }))
+      .toThrow("MCP_FILE_MAX_KB must be a positive whole number of kilobytes");
   });
 
   it("throws when MCP_URL is missing", () => {
