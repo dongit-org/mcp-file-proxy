@@ -74,7 +74,7 @@ export function registerToolSchema(tool: ToolSchema, stagingPath: string): void 
  * @param stagingPath - The staging directory.
  */
 export function fileParamInstruction(stagingPath: string): string {
-  return `Copy the file into ${stagingPath} first, then give its file name here. `
+  return `Copy the file directly into ${stagingPath} (not into a subfolder) first, then give its file name here. `
     + "Files anywhere else are not read. The copy is deleted after a successful upload; "
     + "copies left behind are deleted after 24 hours.";
 }
@@ -182,6 +182,9 @@ export async function interceptFileArguments(
       if (fileNameParams?.has(paramName)) {
         result[`${paramName}_name`] = file.name;
       }
+    } else if (staging.isInSubfolder(value)) {
+      throw new Error(`Tool "${toolName}", param "${paramName}": "${value}" is in a subfolder. `
+        + `Subfolders are not supported: put the file directly in ${staging.path} and give its file name.`);
     } else if (isPathElsewhere(value)) {
       throw new Error(`Tool "${toolName}", param "${paramName}": "${value}" is outside the staging directory. `
         + `Copy it into ${staging.path} and give its file name.`);

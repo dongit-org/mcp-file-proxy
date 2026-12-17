@@ -85,6 +85,27 @@ describe("StagingDir.resolveName", () => {
   });
 });
 
+describe("StagingDir.isInSubfolder", () => {
+  beforeEach(() => {
+    mkdirSync(join(staging.path, "photos"));
+    writeFileSync(join(staging.path, "photos", "cat.jpg"), "x");
+  });
+
+  it("recognises an existing file in a subfolder, relative or absolute", () => {
+    expect(staging.isInSubfolder("photos/cat.jpg")).toBe(true);
+    expect(staging.isInSubfolder(join(staging.path, "photos", "cat.jpg"))).toBe(true);
+  });
+
+  it("ignores values that name nothing in a subfolder", () => {
+    expect(staging.isInSubfolder("photos/missing.jpg")).toBe(false);
+    expect(staging.isInSubfolder("cat.jpg")).toBe(false);
+    expect(staging.isInSubfolder("../secret")).toBe(false);
+    expect(staging.isInSubfolder(secret)).toBe(false);
+    expect(staging.isInSubfolder("iVBORw0KGgo/AAAA+bbbb==")).toBe(false);
+    expect(staging.isInSubfolder(`a/${"x".repeat(5000)}`)).toBe(false);
+  });
+});
+
 describe("StagingDir.openFile", () => {
   it("reads a copied file", () => {
     writeFileSync(join(staging.path, "report.txt"), "report");
@@ -246,12 +267,52 @@ describe("StagingDir.removeStale", () => {
     expect(readFileSync(secret, "utf8")).toBe("PRIVATE KEY");
   });
 
-  it("leaves subdirectories and their contents alone", () => {
-    mkdirSync(join(staging.path, "folder"));
-    writeFileSync(join(staging.path, "folder", "inside.txt"), "x");
+  it("deletes an old subfolder with everything in it", () => {
+    mkdirSync(join(staging.path, "photos", "day1"), { recursive: true });
+    writeFileSync(join(staging.path, "photos", "day1", "cat.jpg"), "x");
+
+    expect(staging.removeStale(STALE_FILE_AGE_MS, later(STALE_FILE_AGE_MS - 60_000))).toEqual([]);
+    expect(staging.removeStale(STALE_FILE_AGE_MS, later(STALE_FILE_AGE_MS + 60_000))).toEqual(["photos"]);
+    expect(existsSync(join(staging.path, "photos"))).toBe(false);
+  });
+
+  it("keeps a subfolder until the newest thing in it is old enough", () => {
+    mkdirSync(join(staging.path, "photos"));
+    writeFileSync(join(staging.path, "photos", "old.jpg"), "x");
+    const older = statSync(join(staging.path, "photos", "old.jpg")).ctimeMs;
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50); // Let the clock move on.
+    writeFileSync(join(staging.path, "photos", "new.jpg"), "x");
+    const newer = statSync(join(staging.path, "photos", "new.jpg")).ctimeMs;
+    expect(newer).toBeGreaterThan(older);
+
+    expect(staging.removeStale(STALE_FILE_AGE_MS, older + STALE_FILE_AGE_MS + (newer - older) / 2)).toEqual([]);
+    expect(existsSync(join(staging.path, "photos", "old.jpg"))).toBe(true);
+    expect(staging.removeStale(STALE_FILE_AGE_MS, newer + STALE_FILE_AGE_MS)).toEqual(["photos"]);
+  });
+
+  it.runIf(posix)("deletes links inside a subfolder, never what they point to", () => {
+    mkdirSync(join(staging.path, "photos"));
+    symlinkSync(secret, join(staging.path, "photos", "key"));
+    symlinkSync(root, join(staging.path, "photos", "home"));
+
+    expect(staging.removeStale(STALE_FILE_AGE_MS, later(2 * STALE_FILE_AGE_MS))).toEqual(["photos"]);
+    expect(readFileSync(secret, "utf8")).toBe("PRIVATE KEY");
+    expect(existsSync(staging.path)).toBe(true);
+  });
+
+  it.runIf(posix)("deletes a top-level link to a folder, never the folder", () => {
+    symlinkSync(root, join(staging.path, "home"));
+
+    expect(staging.removeStale(STALE_FILE_AGE_MS, later(2 * STALE_FILE_AGE_MS))).toEqual(["home"]);
+    expect(readFileSync(secret, "utf8")).toBe("PRIVATE KEY");
+  });
+
+  it("leaves a subfolder nested too deeply to check safely", () => {
+    const deep = join(staging.path, ...Array.from({ length: 40 }, (_, i) => `d${i}`));
+    mkdirSync(deep, { recursive: true });
 
     expect(staging.removeStale(STALE_FILE_AGE_MS, later(2 * STALE_FILE_AGE_MS))).toEqual([]);
-    expect(existsSync(join(staging.path, "folder", "inside.txt"))).toBe(true);
+    expect(existsSync(deep)).toBe(true);
   });
 
   it.runIf(posix)("deletes nothing after the directory is swapped for a link to elsewhere", () => {

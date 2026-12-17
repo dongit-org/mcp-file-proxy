@@ -13,7 +13,7 @@ The proxy inspects each tool's `inputSchema` when it receives a `tools/list` res
 with `"format": "binary"` is treated as a file parameter. To send a file, the agent first copies it into the proxy's
 **staging directory**, then gives its file name as the parameter value. The proxy reads the file from there,
 base64-encodes it and forwards it. Once the remote server accepts the call, the proxy deletes the copy. If the tool
-reports an error, the copy is kept so the agent can retry. Copies left behind are deleted after 24 hours. Values that are already base64-encoded are passed through
+reports an error, the copy is kept so the agent can retry. Anything left behind is deleted after 24 hours. Values that are already base64-encoded are passed through
 unchanged.
 
 To mark a parameter as binary on your server, set `format` to `"binary"` in the tool's input schema:
@@ -53,8 +53,8 @@ host enforces applies to that copy: sandboxing, permission rules or approval pro
 to read cannot be copied in, and so cannot be uploaded.
 
 By default the staging directory is `mcp-file-proxy-files-<uid>` in the system temp directory. Set `MCP_FILE_DIR` to use
-another folder; it must belong to you and must not be writable by other users. Files must be copied in: links are not
-accepted.
+another folder; it must belong to you and must not be writable by other users. Files must be copied in directly: links
+and subfolders are not supported.
 
 Things to keep in mind:
 
@@ -69,8 +69,8 @@ Things to keep in mind:
 ### Cleanup
 
 Copies can be left behind when an upload fails or is interrupted, or when the agent never makes the upload. When the
-proxy starts, and every hour after that, it deletes files that have been in the staging directory for more than 24
-hours. Subdirectories are left alone.
+proxy starts, and every hour after that, it deletes files and subfolders that have been in the staging directory for
+more than 24 hours.
 
 ### Size limit
 

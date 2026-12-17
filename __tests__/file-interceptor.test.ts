@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
-import { appendFileSync, writeFileSync, mkdtempSync, rmSync } from "node:fs";
+import { appendFileSync, mkdirSync, writeFileSync, mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import {
@@ -100,7 +100,7 @@ describe("registerToolSchema", () => {
 
     expect(schema.inputSchema.properties.file.description)
       .toBe(`${fileParamInstruction(TEST_DIR)} The document`);
-    expect(fileParamInstruction(TEST_DIR)).toContain(`Copy the file into ${TEST_DIR}`);
+    expect(fileParamInstruction(TEST_DIR)).toContain(`Copy the file directly into ${TEST_DIR} (not into a subfolder)`);
   });
 
   it("strips file_name siblings from the schema and required array", () => {
@@ -188,6 +188,22 @@ describe("interceptFileArguments", () => {
 
     await expect(interceptFileArguments("upload", { file: "../secret.txt" }))
       .rejects.toThrow("is not a file in");
+  });
+
+  it("tells the agent that subfolders are not supported", async () => {
+    mkdirSync(join(TEST_DIR, "photos"));
+    writeFileSync(join(TEST_DIR, "photos", "cat.jpg"), "x");
+    registerToolSchema({ name: "upload", inputSchema: { properties: { file: { format: "binary" } } } });
+
+    await expect(interceptFileArguments("upload", { file: "photos/cat.jpg" }))
+      .rejects.toThrow(`is in a subfolder. Subfolders are not supported: put the file directly in ${TEST_DIR}`);
+  });
+
+  it("passes through base64 values that contain a slash", async () => {
+    const base64 = "iVBORw0KGgo/AAAA+bbbb==";
+    registerToolSchema({ name: "upload", inputSchema: { properties: { file: { format: "binary" } } } });
+
+    expect((await interceptFileArguments("upload", { file: base64 })).file).toBe(base64);
   });
 
   it("passes through long base64 values that cannot be file names", async () => {

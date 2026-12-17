@@ -1,9 +1,9 @@
 import {
   constants, closeSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readlinkSync,
-  realpathSync, unlinkSync,
+  realpathSync, rmdirSync, unlinkSync,
 } from "node:fs";
 import type { Stats } from "node:fs";
-import { basename, dirname, isAbsolute, join, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { tmpdir } from "node:os";
 
 /**
@@ -53,7 +53,7 @@ export interface StagedFile {
  * copies the file into this directory with its own tools, so whatever the
  * agent's host enforces (sandbox, permission rules, prompts) applies to that
  * copy. The proxy then reads the file from here and deletes it after upload.
- * Files left behind are deleted after 24 hours.
+ * Files and subfolders left behind are deleted after 24 hours.
  *
  * Because creating a link needs no read access to its target, the directory
  * must not let a link stand in for a copy: names are bare file names,
@@ -183,15 +183,16 @@ export class StagingDir {
   }
 
   /**
-   * Deletes files that have been in the directory for longer than
-   * `maxAgeMs`, left over by failed or interrupted uploads. Age is measured
-   * from the file's change time, which is set when the file is put here and
-   * cannot be backdated (unlike the modification time, which `cp -p` copies).
-   * Only the top level is checked: subdirectories are left alone, and a link
-   * is deleted itself, never what it points to.
-   * @param maxAgeMs - How old a file must be to be deleted.
+   * Deletes files and subfolders that have been in the directory for longer
+   * than `maxAgeMs`, left over by failed or interrupted uploads, or never
+   * uploaded. Subfolders can't be uploaded from, so one is deleted once it
+   * and everything in it is old enough. Age is measured from the change
+   * time, which is set when something is put here and cannot be backdated
+   * (unlike the modification time, which `cp -p` copies). A link is deleted
+   * itself, never what it points to.
+   * @param maxAgeMs - How old an entry must be to be deleted.
    * @param now - The current time, in milliseconds since the epoch.
-   * @returns The names of the deleted files.
+   * @returns The names of the deleted top-level files and subfolders.
    */
   removeStale(maxAgeMs: number = STALE_FILE_AGE_MS, now: number = Date.now()): string[] {
     return this.inPinnedDirectory((dir) => {
@@ -199,14 +200,43 @@ export class StagingDir {
       for (const name of readdirSync(dir)) {
         const entry = join(dir, name);
         const stats = lstatSync(entry, { throwIfNoEntry: false });
-        if (!stats || stats.isDirectory() || now - stats.ctimeMs < maxAgeMs) {
+        if (!stats) {
           continue;
         }
-        unlinkSync(entry);
-        removed.push(name);
+
+        if (stats.isDirectory()) {
+          const newest = inOpenedSubfolder(dir, name, 1, newestChange);
+          if (newest !== undefined && now - newest >= maxAgeMs) {
+            inOpenedSubfolder(dir, name, 1, removeContents);
+            rmdirSync(entry);
+            removed.push(name);
+          }
+        } else if (now - stats.ctimeMs >= maxAgeMs) {
+          unlinkSync(entry);
+          removed.push(name);
+        }
       }
       return removed;
     });
+  }
+
+  /**
+   * Returns true if `value` names something that exists inside a subfolder
+   * of this directory, which can't be uploaded from, so the agent can be
+   * told to put the file directly in this directory instead.
+   * @param value - The value the agent supplied.
+   */
+  isInSubfolder(value: string): boolean {
+    const target = resolve(this.path, value);
+    const inside = relative(this.path, target);
+    if (inside === "" || inside.startsWith("..") || isAbsolute(inside) || !/[/\\]/.test(inside)) {
+      return false;
+    }
+    try {
+      return lstatSync(target, { throwIfNoEntry: false }) !== undefined;
+    } catch (_: unknown) {
+      return false; // Such as a long base64 value that is not a path at all.
+    }
   }
 
   /**
@@ -283,6 +313,84 @@ export function scheduleStaleCleanup(staging: StagingDir): NodeJS.Timeout {
 
   clean();
   return setInterval(clean, STALE_CHECK_INTERVAL_MS).unref();
+}
+
+/**
+ * How deep the cleanup goes into nested subfolders. Anything deeper is left
+ * alone, so a deliberately deep tree cannot use up file handles or the stack.
+ */
+const MAX_CLEANUP_DEPTH = 32;
+
+/**
+ * Runs `action` on a subfolder of `parent`, with a path a swap cannot
+ * redirect. On Linux the subfolder is opened without following links and
+ * reached through /proc/self/fd, so if it is swapped for a link the open
+ * fails instead of following it. Elsewhere it is checked to be a real
+ * directory first and reached by its path.
+ * @returns What `action` returns, or `undefined` if the subfolder is gone,
+ *   is not a real directory, or is nested too deeply.
+ */
+function inOpenedSubfolder<T>(
+  parent: string,
+  name: string,
+  depth: number,
+  action: (dir: string, depth: number) => T,
+): T | undefined {
+  if (depth > MAX_CLEANUP_DEPTH) {
+    return undefined;
+  }
+  const path = join(parent, name);
+
+  if (!existsSync("/proc/self/fd")) {
+    return lstatSync(path, { throwIfNoEntry: false })?.isDirectory() ? action(path, depth) : undefined;
+  }
+
+  let fd: number;
+  try {
+    fd = openSync(path, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
+  } catch (_: unknown) {
+    return undefined; // Gone, or replaced by a link or a file.
+  }
+  try {
+    return action(`/proc/self/fd/${fd}`, depth);
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/**
+ * Returns the most recent change time of a folder and everything in it, or
+ * `undefined` if part of it could not be checked (so it is never treated as
+ * old). Links are not followed.
+ */
+function newestChange(dir: string, depth: number): number | undefined {
+  let newest = lstatSync(dir).ctimeMs;
+  for (const name of readdirSync(dir)) {
+    const stats = lstatSync(join(dir, name), { throwIfNoEntry: false });
+    if (!stats) {
+      continue;
+    }
+    const changed = stats.isDirectory() ? inOpenedSubfolder(dir, name, depth + 1, newestChange) : stats.ctimeMs;
+    if (changed === undefined) {
+      return undefined;
+    }
+    newest = Math.max(newest, changed);
+  }
+  return newest;
+}
+
+/** Deletes everything in a folder, without following links. */
+function removeContents(dir: string, depth: number): void {
+  for (const name of readdirSync(dir)) {
+    const entry = join(dir, name);
+    const stats = lstatSync(entry, { throwIfNoEntry: false });
+    if (stats?.isDirectory()) {
+      inOpenedSubfolder(dir, name, depth + 1, removeContents);
+      rmdirSync(entry);
+    } else if (stats) {
+      unlinkSync(entry);
+    }
+  }
 }
 
 /** Formats a byte count for messages, in units of 1024. */
