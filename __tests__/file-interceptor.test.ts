@@ -9,6 +9,7 @@ import {
   getCachedFileParams,
   fileParamInstruction,
   streamStagedFile,
+  BASE64_PREFIX,
 } from "../src/file-interceptor.js";
 import { StagingDir } from "../src/staging-dir.js";
 
@@ -142,7 +143,7 @@ describe("interceptFileArguments", () => {
     expect(decoded).toBe("hello world");
   });
 
-  it("passes through base64-encoded values unchanged", async () => {
+  it("passes base64 data with the prefix through, without the prefix", async () => {
     const base64 = Buffer.from("hello world").toString("base64");
 
     registerToolSchema({
@@ -156,7 +157,7 @@ describe("interceptFileArguments", () => {
     });
 
     const result = await interceptFileArguments("upload", {
-      file: base64,
+      file: `${BASE64_PREFIX}${base64}`,
       name: "my-doc",
     });
 
@@ -194,14 +195,54 @@ describe("interceptFileArguments", () => {
     expect((await message(missing)).replace(missing, "PATH")).toBe((await message(existing)).replace(existing, "PATH"));
   });
 
-  it("passes through base64 that starts with a slash, such as JPEG data", async () => {
+  it("passes through prefixed base64 that starts with a slash, such as JPEG data", async () => {
     registerToolSchema({ name: "upload", inputSchema: { properties: { file: { format: "binary" } } } });
     const jpeg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10]).toString("base64");
     expect(jpeg.startsWith("/9j/")).toBe(true);
 
-    const result = await interceptFileArguments("upload", { file: jpeg });
+    const result = await interceptFileArguments("upload", { file: `${BASE64_PREFIX}${jpeg}` });
 
     expect(result.file).toBe(jpeg);
+  });
+
+  it("never sends a value without the prefix as data, even if it looks like base64", async () => {
+    registerToolSchema({ name: "upload", inputSchema: { properties: { file: { format: "binary" } } } });
+
+    // A file the agent forgot to copy in, whose name happens to be valid base64.
+    await expect(interceptFileArguments("upload", { file: "invoice" }))
+      .rejects.toThrow(`is not a file in ${TEST_DIR}. Copy the file there first, or to send data`);
+    await expect(interceptFileArguments("upload", { file: "/tmp/abcdefg" }))
+      .rejects.toThrow("is outside the staging directory");
+    await expect(interceptFileArguments("upload", { file: Buffer.from("hello world").toString("base64") }))
+      .rejects.toThrow("is not a file in");
+  });
+
+  it.each([
+    ["characters outside the alphabet", "aGVsbG8.d29ybGQ="],
+    ["missing padding", "aGVsbG8"],
+    ["padding in the middle", "aGVs=bG8="],
+  ])("refuses prefixed data with %s", async (_, data) => {
+    registerToolSchema({ name: "upload", inputSchema: { properties: { file: { format: "binary" } } } });
+
+    await expect(interceptFileArguments("upload", { file: `${BASE64_PREFIX}${data}` }))
+      .rejects.toThrow("is not valid base64");
+  });
+
+  it("accepts prefixed data with line breaks, and empty data", async () => {
+    registerToolSchema({ name: "upload", inputSchema: { properties: { file: { format: "binary" } } } });
+
+    expect((await interceptFileArguments("upload", { file: `${BASE64_PREFIX}aGVs\nbG8=` })).file).toBe("aGVs\nbG8=");
+    expect((await interceptFileArguments("upload", { file: BASE64_PREFIX })).file).toBe("");
+  });
+
+  it("quotes only the start of a long value in an error", async () => {
+    registerToolSchema({ name: "upload", inputSchema: { properties: { file: { format: "binary" } } } });
+    const long = `/${"A".repeat(5000)}`;
+
+    const message = await interceptFileArguments("upload", { file: long }).catch((error: Error) => error.message);
+
+    expect(message).toContain(`"${long.slice(0, 100)}..."`);
+    expect((message as string).length).toBeLessThan(400);
   });
 
   it("refuses a relative path that climbs out of the staging directory", async () => {
@@ -221,18 +262,18 @@ describe("interceptFileArguments", () => {
       .rejects.toThrow(`is in a subfolder. Subfolders are not supported: put the file directly in ${TEST_DIR}`);
   });
 
-  it("passes through base64 values that contain a slash", async () => {
-    const base64 = "iVBORw0KGgo/AAAA+bbbb==";
+  it("passes through prefixed base64 values that contain a slash", async () => {
+    const base64 = "iVBORw0KGgo/AAAA+bbbbb==";
     registerToolSchema({ name: "upload", inputSchema: { properties: { file: { format: "binary" } } } });
 
-    expect((await interceptFileArguments("upload", { file: base64 })).file).toBe(base64);
+    expect((await interceptFileArguments("upload", { file: `${BASE64_PREFIX}${base64}` })).file).toBe(base64);
   });
 
-  it("passes through long base64 values that cannot be file names", async () => {
+  it("passes through long prefixed base64 values", async () => {
     const base64 = Buffer.alloc(3000, 7).toString("base64");
     registerToolSchema({ name: "upload", inputSchema: { properties: { file: { format: "binary" } } } });
 
-    expect((await interceptFileArguments("upload", { file: base64 })).file).toBe(base64);
+    expect((await interceptFileArguments("upload", { file: `${BASE64_PREFIX}${base64}` })).file).toBe(base64);
   });
 
   it("uploads an empty file as an empty string", async () => {
@@ -387,7 +428,7 @@ describe("interceptFileArguments", () => {
     expect(result).not.toHaveProperty("file_name");
   });
 
-  it("does not inject file_name when value is already base64", async () => {
+  it("does not inject file_name when the value is base64 data", async () => {
     const base64 = Buffer.from("hello world").toString("base64");
 
     registerToolSchema({
@@ -400,7 +441,7 @@ describe("interceptFileArguments", () => {
       },
     });
 
-    const result = await interceptFileArguments("upload", { file: base64 });
+    const result = await interceptFileArguments("upload", { file: `${BASE64_PREFIX}${base64}` });
 
     expect(result).not.toHaveProperty("file_name");
   });

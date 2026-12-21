@@ -13,8 +13,12 @@ The proxy inspects each tool's `inputSchema` when it receives a `tools/list` res
 with `"format": "binary"` is treated as a file parameter. To send a file, the agent first copies it into the proxy's
 **staging directory**, then gives its file name as the parameter value. The proxy reads the file from there,
 base64-encodes it and forwards it. Once the remote server accepts the call, the proxy deletes the copy. If the tool
-reports an error, the copy is kept so the agent can retry. Anything left behind is deleted after 24 hours. Values that are already base64-encoded are passed through
-unchanged.
+reports an error, the copy is kept so the agent can retry. Anything left behind is deleted after 24 hours.
+
+To send data instead of a file, the agent gives it base64-encoded with the prefix `base64:`, such as
+`base64:aGVsbG8gd29ybGQ=`. The proxy removes the prefix and forwards the base64 unchanged. It must be standard, padded
+base64. A value without the prefix is always treated as a file name, so a file the agent forgot to copy in is reported
+as missing instead of being sent as data.
 
 To mark a parameter as binary on your server, set `format` to `"binary"` in the tool's input schema:
 
@@ -39,7 +43,7 @@ To mark a parameter as binary on your server, set `format` to `"binary"` in the 
 ```
 
 The proxy prepends an instruction to the description of binary parameters, telling the agent to copy the file into the
-staging directory and give its name.
+staging directory and give its name, or to send data with the `base64:` prefix.
 
 If an optional `<param>_name` string parameter is declared alongside a binary param (e.g. `file_name` next to `file`), the
 proxy hides it from the client and auto-fills it with the file's name on each call, so the server can store the

@@ -76,7 +76,8 @@ export function registerToolSchema(tool: ToolSchema, stagingPath: string): void 
 export function fileParamInstruction(stagingPath: string): string {
   return `Copy the file directly into ${stagingPath} (not into a subfolder) first, then give its file name here. `
     + "Files anywhere else are not read. The copy is deleted after a successful upload; "
-    + "copies left behind are deleted after 24 hours.";
+    + "copies left behind are deleted after 24 hours. "
+    + `To send data instead of a file, give it base64-encoded with the prefix "${BASE64_PREFIX}".`;
 }
 
 export function clearSchemaCache(): void {
@@ -88,8 +89,21 @@ export function getCachedFileParams(toolName: string): Set<string> | undefined {
   return fileParamCache.get(toolName);
 }
 
+/**
+ * The prefix that marks a value as base64 data rather than a file name. A
+ * value without it is always treated as a file name, so a file the agent
+ * forgot to copy into the staging directory is reported, not sent as data.
+ */
+export const BASE64_PREFIX = "base64:";
+
+/**
+ * Returns true if `value` is standard, padded base64. Line breaks are allowed;
+ * without them the length must be a multiple of 4, which catches truncated
+ * data.
+ */
 function isBase64(value: string): boolean {
-  return /^[A-Za-z0-9+/\n\r]+=*$/.test(value);
+  const data = value.replace(/[\r\n]/g, "");
+  return data.length % 4 === 0 && /^[A-Za-z0-9+/]*={0,2}$/.test(data);
 }
 
 /**
@@ -124,29 +138,17 @@ export interface InterceptedArguments {
 }
 
 /**
- * Returns true if `value` looks like an absolute path rather than base64, so
- * the agent can be told to copy the file into the staging directory.
- *
- * Decided from the value alone, never by checking the disk: the answer must
- * not tell the agent whether a path it may not see exists. Base64 can start
- * with "/" too (JPEG data starts with "/9j/"), but its length without line
- * breaks is always a multiple of 4, which most paths are not.
- */
-function looksLikePath(value: string): boolean {
-  return isAbsolute(value) && !(isBase64(value) && value.replace(/[\r\n]/g, "").length % 4 === 0);
-}
-
-/**
  * Intercepts a tool call's arguments, replacing the names of staged files
  * with their base64-encoded contents for any parameters previously identified
- * as binary. Only files in the staging directory are read. Values that are
- * already valid base64 are passed through unchanged.
+ * as binary. Only files in the staging directory are read. A value with the
+ * prefix "base64:" is data: the prefix is removed and the base64 after it
+ * is passed through.
  * @param toolName - The name of the tool being called.
  * @param args - The original argument map from the tool call.
  * @param staging - The staging directory to read files from.
  * @returns The new argument map, and the staged files that were read.
- * @throws If a binary parameter's value is neither a staged file nor valid
- *   base64, or if a staged file fails a safety check.
+ * @throws If a binary parameter's value is neither a staged file nor
+ *   prefixed base64, or if a staged file fails a safety check.
  */
 export async function interceptFileArguments(
   toolName: string,
@@ -170,6 +172,17 @@ export async function interceptFileArguments(
       continue;
     }
 
+    if (value.startsWith(BASE64_PREFIX)) {
+      const data = value.slice(BASE64_PREFIX.length);
+      if (!isBase64(data)) {
+        throw new Error(`Tool "${toolName}", param "${paramName}": the value after "${BASE64_PREFIX}" `
+          + "is not valid base64 (standard alphabet, padded with \"=\" to a multiple of 4 characters)");
+      }
+      result[paramName] = data;
+      continue;
+    }
+
+    const shown = value.length > 100 ? `${value.slice(0, 100)}...` : value;
     const name = staging.resolveName(value);
     const file = name === undefined ? undefined : staging.openFile(name);
 
@@ -181,14 +194,16 @@ export async function interceptFileArguments(
         result[`${paramName}_name`] = file.name;
       }
     } else if (staging.isInSubfolder(value)) {
-      throw new Error(`Tool "${toolName}", param "${paramName}": "${value}" is in a subfolder. `
+      throw new Error(`Tool "${toolName}", param "${paramName}": "${shown}" is in a subfolder. `
         + `Subfolders are not supported: put the file directly in ${staging.path} and give its file name.`);
-    } else if (looksLikePath(value)) {
-      throw new Error(`Tool "${toolName}", param "${paramName}": "${value}" is outside the staging directory. `
+    } else if (isAbsolute(value)) {
+      // Not checked on disk: the answer must not tell the agent whether a
+      // path it may not see exists.
+      throw new Error(`Tool "${toolName}", param "${paramName}": "${shown}" is outside the staging directory. `
         + `Copy it into ${staging.path} and give its file name.`);
-    } else if (!isBase64(value)) {
-      throw new Error(`Tool "${toolName}", param "${paramName}": "${value}" is not a file in ${staging.path} `
-        + "or a base64-encoded string");
+    } else {
+      throw new Error(`Tool "${toolName}", param "${paramName}": "${shown}" is not a file in ${staging.path}. `
+        + `Copy the file there first, or to send data, give it base64-encoded with the prefix "${BASE64_PREFIX}".`);
     }
   }
 
