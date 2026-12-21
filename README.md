@@ -49,8 +49,9 @@ original filename.
 
 The proxy only reads files from the staging directory. It never reads a path the agent names anywhere else, so it
 cannot reach a file the agent could not reach itself. The agent copies the file in with its own tools, and whatever its
-host enforces applies to that copy: sandboxing, permission rules or approval prompts. A file the agent is not allowed
-to read cannot be copied in, and so cannot be uploaded.
+host enforces applies to that copy: sandboxing, permission rules or approval prompts. The proxy can only upload a file
+the agent could already get at with its own tools. (If a host blocks reading a file by its path but lets the agent
+move it, the agent can read the moved file anyway: that gap is the host's, not the proxy's.)
 
 By default the staging directory is `mcp-file-proxy-files-<uid>` in the system temp directory. Set `MCP_FILE_DIR` to use
 another folder; it must belong to you and must not be writable by other users. Files must be copied in directly: links
