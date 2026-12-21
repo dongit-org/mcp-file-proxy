@@ -103,8 +103,7 @@ export class StagingDir {
    * Because the proxy deletes what is left in the directory, it must be a
    * folder used only by the proxy. It is accepted if it is empty, in which
    * case it is marked with {@link MARKER_FILE}, or if it already has that
-   * marker. The default staging directory is also accepted when it has files
-   * but no marker, as left by earlier versions. The home folder, the folder
+   * marker (from an earlier start). The home folder, the folder
    * the proxy was started in, and any folder that contains either are always
    * refused, marker or not.
    *
@@ -441,8 +440,8 @@ function refuseProtected(real: string): void {
 
 /**
  * Makes sure the working directory (the staging directory) is used only by
- * the proxy: marks it if it is empty, accepts it if it is already marked,
- * and refuses it otherwise.
+ * the proxy: marks it if it is empty, accepts it if the proxy marked it on
+ * an earlier start, and refuses it otherwise.
  * @param real - The staging directory's real path, for messages.
  */
 function claimDirectory(real: string): void {
@@ -455,12 +454,10 @@ function claimDirectory(real: string): void {
   }
 
   const entries = readdirSync(".");
-  const isDefault = real === join(realpathSync(dirname(defaultStagingDir())), basename(defaultStagingDir()));
-  if (entries.length > 0 && !isDefault) {
+  if (entries.length > 0) {
     const shown = entries.slice(0, 3).join(", ") + (entries.length > 3 ? ", ..." : "");
     throw new Error(`Staging directory ${real} is not empty (${shown}). The proxy deletes what is left in its `
-      + "staging directory, so it only uses a folder that is empty or that it marked as its own. Set MCP_FILE_DIR "
-      + `to a new folder, or, if this folder is used only by the proxy, create an empty file named ${MARKER_FILE} in it`);
+      + "staging directory, so it only uses a new, empty folder: set MCP_FILE_DIR to one");
   }
 
   // Exclusive, so an existing file or link is never written through.

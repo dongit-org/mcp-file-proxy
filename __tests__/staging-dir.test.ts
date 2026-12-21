@@ -123,14 +123,12 @@ describe("StagingDir.open: a folder used only by the proxy", () => {
     expect(() => StagingDir.open(dir)).toThrow("is not a regular file");
   });
 
-  it.runIf(posix)("accepts the default folder with left-over files from an earlier version", () => {
+  it.runIf(posix)("refuses the default folder too if it has files and no marker", () => {
     process.env.TMPDIR = root;
     mkdirSync(defaultStagingDir(), { mode: 0o700 });
-    writeFileSync(join(defaultStagingDir(), "left-over.txt"), "x");
+    writeFileSync(join(defaultStagingDir(), "file.txt"), "x");
 
-    const opened = StagingDir.open(defaultStagingDir());
-
-    expect(existsSync(join(opened.path, MARKER_FILE))).toBe(true);
+    expect(() => StagingDir.open(defaultStagingDir())).toThrow("is not empty (file.txt)");
   });
 
   it.runIf(posix)("refuses the home folder and folders containing it, even when marked", () => {

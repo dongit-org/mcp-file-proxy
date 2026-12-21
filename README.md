@@ -57,8 +57,8 @@ another folder; it must belong to you and must not be writable by other users. F
 and subfolders are not supported.
 
 Because the proxy deletes what is left in the staging directory, it must be a folder used only by the proxy. The proxy
-accepts an empty folder and marks it as its own with a `.mcp-file-proxy-staging` file; after that, it accepts the
-folder whatever is in it. A folder with files in it and no marker is refused. Your home folder, the folder the proxy is
+only accepts a new, empty folder, which it marks as its own with a `.mcp-file-proxy-staging` file; on later starts it
+accepts that folder whatever is in it. A folder with files in it and no marker is refused. Your home folder, the folder the proxy is
 started in (usually your project) and any folder containing either are always refused.
 
 The proxy makes the staging directory its working directory and opens files by name inside it. That way, renaming the
