@@ -3,6 +3,8 @@ import {
   chmodSync, closeSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync,
   renameSync, rmSync, statSync, symlinkSync, truncateSync, utimesSync, writeFileSync,
 } from "node:fs";
+import { execFileSync, spawn } from "node:child_process";
+import { once } from "node:events";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import {
@@ -10,6 +12,8 @@ import {
 } from "../src/staging-dir.js";
 
 const posix = process.platform !== "win32";
+// Subfolders are only cleaned up where /proc lets them be reached safely.
+const hasProc = existsSync("/proc/self/fd");
 
 let root: string;
 let secret: string;
@@ -56,6 +60,18 @@ describe("StagingDir.open", () => {
     expect(() => StagingDir.open(link)).toThrow("is not a directory (a symbolic link is not accepted)");
   });
 
+  it("makes the staging directory the working directory", () => {
+    expect(statSync(".").ino).toBe(statSync(staging.path).ino);
+  });
+
+  it("leaves an earlier staging directory unusable once another is opened", () => {
+    writeFileSync(join(staging.path, "file"), "x");
+    StagingDir.open(join(root, "other"));
+
+    expect(() => staging.openFile("file")).toThrow("is no longer the staging directory");
+    expect(() => staging.removeStale()).toThrow("is no longer the staging directory");
+  });
+
   it.runIf(posix)("refuses a staging directory that others can write to", () => {
     const shared = join(root, "shared");
     mkdirSync(shared);
@@ -76,6 +92,11 @@ describe("StagingDir.resolveName", () => {
 
   it.each(["../secret", "sub/file", "sub\\file", ".", "..", "a\0b"])("refuses %j", (value) => {
     expect(staging.resolveName(value)).toBeUndefined();
+  });
+
+  it("names the file an absolute path resolves to, never . or ..", () => {
+    expect(staging.resolveName(`${staging.path}/x/sub/..`)).toBe("x");
+    expect(staging.resolveName(`${staging.path}/x/.`)).toBe("x");
   });
 
   it("refuses absolute paths elsewhere, including ones that climb back out", () => {
@@ -166,6 +187,52 @@ describe("StagingDir.openFile", () => {
     mkdirSync(join(staging.path, "folder"));
 
     expect(() => readStaged("folder")).toThrow("is not a regular file");
+  });
+
+  it.runIf(posix)("refuses a named pipe without waiting on it", () => {
+    execFileSync("mkfifo", [join(staging.path, "pipe")]);
+
+    expect(() => staging.openFile("pipe")).toThrow("is not a regular file");
+  });
+
+  it.runIf(posix)("never reads a file elsewhere while the directory is swapped for a link and back", async () => {
+    // The agent can rename the staging directory and put a link to another
+    // folder in its place for a moment, between the proxy's checks. Another
+    // process does this as fast as it can, while this one keeps reading.
+    writeFileSync(join(root, "key"), "PRIVATE KEY");
+    writeFileSync(join(staging.path, "key"), "copy");
+    const swapper = spawn(process.execPath, ["-e", `
+      const fs = require("node:fs");
+      const [path, hidden, link, target, ms] = process.argv.slice(1);
+      fs.symlinkSync(target, link);
+      console.log("ready");
+      const end = Date.now() + Number(ms);
+      while (Date.now() < end) {
+        fs.renameSync(path, hidden);
+        fs.renameSync(link, path);
+        fs.renameSync(path, link);
+        fs.renameSync(hidden, path);
+      }
+    `, staging.path, join(root, "hidden"), join(root, "link"), root, "1500"], { stdio: ["ignore", "pipe", "inherit"] });
+    const exited = once(swapper, "exit");
+    await once(swapper.stdout, "data");
+
+    const reads = new Map<string, number>();
+    const end = Date.now() + 1000;
+    while (Date.now() < end) {
+      let outcome: string;
+      try {
+        outcome = readStaged("key") ?? "missing";
+      } catch (_: unknown) {
+        outcome = "refused";
+      }
+      reads.set(outcome, (reads.get(outcome) ?? 0) + 1);
+    }
+    const [code] = await exited;
+
+    expect(code).toBe(0);
+    expect(reads.get("PRIVATE KEY")).toBeUndefined();
+    expect(reads.get("copy")).toBeGreaterThan(0);
   });
 
   it.runIf(posix)("refuses to read after the directory is swapped for a link to elsewhere", () => {
@@ -267,7 +334,7 @@ describe("StagingDir.removeStale", () => {
     expect(readFileSync(secret, "utf8")).toBe("PRIVATE KEY");
   });
 
-  it("deletes an old subfolder with everything in it", () => {
+  it.runIf(hasProc)("deletes an old subfolder with everything in it", () => {
     mkdirSync(join(staging.path, "photos", "day1"), { recursive: true });
     writeFileSync(join(staging.path, "photos", "day1", "cat.jpg"), "x");
 
@@ -276,7 +343,7 @@ describe("StagingDir.removeStale", () => {
     expect(existsSync(join(staging.path, "photos"))).toBe(false);
   });
 
-  it("keeps a subfolder until the newest thing in it is old enough", () => {
+  it.runIf(hasProc)("keeps a subfolder until the newest thing in it is old enough", () => {
     mkdirSync(join(staging.path, "photos"));
     writeFileSync(join(staging.path, "photos", "old.jpg"), "x");
     const older = statSync(join(staging.path, "photos", "old.jpg")).ctimeMs;
@@ -290,7 +357,7 @@ describe("StagingDir.removeStale", () => {
     expect(staging.removeStale(STALE_FILE_AGE_MS, newer + STALE_FILE_AGE_MS)).toEqual(["photos"]);
   });
 
-  it.runIf(posix)("deletes links inside a subfolder, never what they point to", () => {
+  it.runIf(hasProc)("deletes links inside a subfolder, never what they point to", () => {
     mkdirSync(join(staging.path, "photos"));
     symlinkSync(secret, join(staging.path, "photos", "key"));
     symlinkSync(root, join(staging.path, "photos", "home"));
@@ -305,6 +372,14 @@ describe("StagingDir.removeStale", () => {
 
     expect(staging.removeStale(STALE_FILE_AGE_MS, later(2 * STALE_FILE_AGE_MS))).toEqual(["home"]);
     expect(readFileSync(secret, "utf8")).toBe("PRIVATE KEY");
+  });
+
+  it.skipIf(hasProc)("leaves subfolders alone where /proc is missing", () => {
+    mkdirSync(join(staging.path, "photos"));
+    writeFileSync(join(staging.path, "photos", "cat.jpg"), "x");
+
+    expect(staging.removeStale(STALE_FILE_AGE_MS, later(2 * STALE_FILE_AGE_MS))).toEqual([]);
+    expect(existsSync(join(staging.path, "photos", "cat.jpg"))).toBe(true);
   });
 
   it("leaves a subfolder nested too deeply to check safely", () => {

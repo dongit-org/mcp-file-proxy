@@ -1,6 +1,6 @@
 import {
-  constants, closeSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readlinkSync,
-  realpathSync, rmdirSync, unlinkSync,
+  constants, closeSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, realpathSync,
+  rmdirSync, unlinkSync,
 } from "node:fs";
 import type { Stats } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
@@ -59,6 +59,14 @@ export interface StagedFile {
  * must not let a link stand in for a copy: names are bare file names,
  * symbolic links are refused, hard links are refused, and the directory
  * itself must be a real directory that only its owner can write to.
+ *
+ * The directory's path cannot be trusted between one check and the next: the
+ * agent can rename the directory and put a link to some other folder in its
+ * place for a moment. So {@link StagingDir.open} makes the directory the
+ * process's working directory, and files are opened by bare name relative to
+ * it. The working directory refers to the directory itself, not its path, so
+ * a swapped path cannot redirect a read or a delete. (Node has no `openat`;
+ * this gives the same guarantee on every platform.)
  */
 export class StagingDir {
   readonly path: string;
@@ -75,8 +83,13 @@ export class StagingDir {
   }
 
   /**
-   * Creates the directory (mode 0700) if it does not exist, and checks it
-   * is safe to use.
+   * Creates the directory (mode 0700) if it does not exist, checks it is safe
+   * to use, and makes it the process's working directory.
+   *
+   * Changing the working directory affects the whole process: resolve any
+   * relative path that is used later before calling this, and do not change
+   * the working directory afterwards. Only the most recently opened staging
+   * directory can be used; an earlier one refuses to read or delete.
    * @param path - The directory to use. Resolved against the working directory.
    * @param maxFileBytes - The largest file, in bytes, to accept.
    * @returns The staging directory.
@@ -89,7 +102,15 @@ export class StagingDir {
     const absolute = resolve(path);
     mkdirSync(absolute, { recursive: true, mode: 0o700 });
     const real = join(realpathSync(dirname(absolute)), basename(absolute));
-    return new StagingDir(real, checkDirectory(real), maxFileBytes);
+    const checked = checkDirectory(real);
+    process.chdir(real);
+
+    // chdir follows the path, so confirm it landed in the directory checked.
+    const landed = checkDirectory(".", real);
+    if (landed.dev !== checked.dev || landed.ino !== checked.ino) {
+      throw new Error(`Staging directory ${real} changed while it was being opened`);
+    }
+    return new StagingDir(real, landed, maxFileBytes);
   }
 
   /**
@@ -101,7 +122,8 @@ export class StagingDir {
    */
   resolveName(value: string): string | undefined {
     if (isAbsolute(value)) {
-      return dirname(resolve(value)) === this.path ? basename(value) : undefined;
+      const full = resolve(value);
+      return dirname(full) === this.path ? this.resolveName(basename(full)) : undefined;
     }
 
     if (value === "." || value === ".." || /[/\\\0]/.test(value)) {
@@ -120,11 +142,12 @@ export class StagingDir {
    */
   openFile(name: string): StagedFile | undefined {
     this.checkUnchanged();
-    const filePath = join(this.path, name);
 
+    // By bare name, so it is looked up in the working directory: the
+    // staging directory itself, whatever its path now leads to.
     let before: Stats | undefined;
     try {
-      before = lstatSync(filePath, { throwIfNoEntry: false });
+      before = lstatSync(name, { throwIfNoEntry: false });
     } catch (error: unknown) {
       // A long base64 value is not a file name, so it is not a staged file.
       if ((error as NodeJS.ErrnoException).code === "ENAMETOOLONG") {
@@ -138,10 +161,16 @@ export class StagingDir {
     if (before.isSymbolicLink()) {
       throw new Error(`"${name}" is a symbolic link. Copy the file itself into ${this.path}`);
     }
+    // Checked before opening: opening a named pipe would wait for a writer
+    // and block the whole proxy.
+    if (!before.isFile()) {
+      throw new Error(`"${name}" in ${this.path} is not a regular file`);
+    }
 
-    // O_NOFOLLOW refuses a symlink swapped in after the check above. It does
-    // not exist on Windows, where the checks on the opened file below apply.
-    const fd = openSync(filePath, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+    // O_NOFOLLOW refuses a symlink swapped in after the check above, and
+    // O_NONBLOCK keeps a pipe swapped in from blocking the open. Neither
+    // exists on Windows, where the checks on the opened file below apply.
+    const fd = openSync(name, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
     try {
       const stats = fstatSync(fd);
       if (!stats.isFile()) {
@@ -157,7 +186,6 @@ export class StagingDir {
       if (stats.dev !== before.dev || stats.ino !== before.ino) {
         throw new Error(`"${name}" in ${this.path} changed while it was being opened`);
       }
-      this.checkOpenedPath(fd, filePath);
       this.checkUnchanged();
       return { name, fd, size: stats.size, dev: stats.dev, ino: stats.ino };
     } catch (error: unknown) {
@@ -173,13 +201,11 @@ export class StagingDir {
    * @param file - The file returned by {@link openFile}.
    */
   remove(file: StagedFile): void {
-    this.inPinnedDirectory((dir) => {
-      const filePath = join(dir, file.name);
-      const stats = lstatSync(filePath, { throwIfNoEntry: false });
-      if (stats?.isFile() && stats.dev === file.dev && stats.ino === file.ino) {
-        unlinkSync(filePath);
-      }
-    });
+    this.checkUnchanged();
+    const stats = lstatSync(file.name, { throwIfNoEntry: false });
+    if (stats?.isFile() && stats.dev === file.dev && stats.ino === file.ino) {
+      unlinkSync(file.name);
+    }
   }
 
   /**
@@ -190,34 +216,37 @@ export class StagingDir {
    * time, which is set when something is put here and cannot be backdated
    * (unlike the modification time, which `cp -p` copies). A link is deleted
    * itself, never what it points to.
+   *
+   * Subfolders are only deleted on Linux, where each one can be opened and
+   * then reached through /proc/self/fd so a swap cannot redirect the delete.
+   * Elsewhere they are left alone.
    * @param maxAgeMs - How old an entry must be to be deleted.
    * @param now - The current time, in milliseconds since the epoch.
    * @returns The names of the deleted top-level files and subfolders.
    */
   removeStale(maxAgeMs: number = STALE_FILE_AGE_MS, now: number = Date.now()): string[] {
-    return this.inPinnedDirectory((dir) => {
-      const removed: string[] = [];
-      for (const name of readdirSync(dir)) {
-        const entry = join(dir, name);
-        const stats = lstatSync(entry, { throwIfNoEntry: false });
-        if (!stats) {
-          continue;
-        }
+    this.checkUnchanged();
+    // Bare names throughout: they are looked up in the working directory.
+    const removed: string[] = [];
+    for (const name of readdirSync(".")) {
+      const stats = lstatSync(name, { throwIfNoEntry: false });
+      if (!stats) {
+        continue;
+      }
 
-        if (stats.isDirectory()) {
-          const newest = inOpenedSubfolder(dir, name, 1, newestChange);
-          if (newest !== undefined && now - newest >= maxAgeMs) {
-            inOpenedSubfolder(dir, name, 1, removeContents);
-            rmdirSync(entry);
-            removed.push(name);
-          }
-        } else if (now - stats.ctimeMs >= maxAgeMs) {
-          unlinkSync(entry);
+      if (stats.isDirectory()) {
+        const newest = inOpenedSubfolder(".", name, 1, newestChange);
+        if (newest !== undefined && now - newest >= maxAgeMs) {
+          inOpenedSubfolder(".", name, 1, removeContents);
+          rmdirSync(name);
           removed.push(name);
         }
+      } else if (now - stats.ctimeMs >= maxAgeMs) {
+        unlinkSync(name);
+        removed.push(name);
       }
-      return removed;
-    });
+    }
+    return removed;
   }
 
   /**
@@ -240,54 +269,22 @@ export class StagingDir {
   }
 
   /**
-   * Runs `action` with a path to this directory that a swap cannot redirect,
-   * so a delete never lands in some other directory.
+   * Throws if the working directory is no longer this staging directory, or
+   * was loosened, or if the staging path no longer leads to it.
    *
-   * On Linux the directory is opened once and reached through
-   * /proc/self/fd, which keeps pointing at the opened directory even if its
-   * path is swapped for a link to somewhere else. Elsewhere the directory is
-   * checked first and reached by its path.
+   * Reads and deletes go through the working directory, so only the first
+   * check keeps them in the right place. The second makes a replaced
+   * directory fail with a clear error, instead of the agent's copies landing
+   * somewhere the proxy never looks.
    */
-  private inPinnedDirectory<T>(action: (dir: string) => T): T {
-    this.checkUnchanged();
-    if (!existsSync("/proc/self/fd")) {
-      return action(this.path);
-    }
-
-    const fd = openSync(this.path, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
-    try {
-      const stats = fstatSync(fd);
-      if (stats.dev !== this.dev || stats.ino !== this.ino) {
-        throw new Error(`Staging directory ${this.path} was replaced`);
-      }
-      return action(`/proc/self/fd/${fd}`);
-    } finally {
-      closeSync(fd);
-    }
-  }
-
-  /** Throws if the directory was replaced or loosened since it was opened. */
   private checkUnchanged(): void {
-    const stats = checkDirectory(this.path);
-    if (stats.dev !== this.dev || stats.ino !== this.ino) {
+    const here = checkDirectory(".", this.path);
+    if (here.dev !== this.dev || here.ino !== this.ino) {
+      throw new Error(`The working directory is no longer the staging directory ${this.path}`);
+    }
+    const there = checkDirectory(this.path);
+    if (there.dev !== this.dev || there.ino !== this.ino) {
       throw new Error(`Staging directory ${this.path} was replaced`);
-    }
-  }
-
-  /**
-   * On Linux, confirms through /proc which file the descriptor actually
-   * refers to. This catches the parent directory being swapped for a link
-   * and back again around the open, which O_NOFOLLOW alone does not.
-   */
-  private checkOpenedPath(fd: number, expected: string): void {
-    let actual: string;
-    try {
-      actual = readlinkSync(`/proc/self/fd/${fd}`);
-    } catch (_: unknown) {
-      return; // No /proc on this platform: rely on the other checks.
-    }
-    if (actual !== expected) {
-      throw new Error(`"${basename(expected)}" does not resolve to a file inside ${this.path}`);
     }
   }
 }
@@ -323,12 +320,12 @@ const MAX_CLEANUP_DEPTH = 32;
 
 /**
  * Runs `action` on a subfolder of `parent`, with a path a swap cannot
- * redirect. On Linux the subfolder is opened without following links and
- * reached through /proc/self/fd, so if it is swapped for a link the open
- * fails instead of following it. Elsewhere it is checked to be a real
- * directory first and reached by its path.
+ * redirect. The subfolder is opened without following links and reached
+ * through /proc/self/fd, so if it is swapped for a link the open fails
+ * instead of following it. Without /proc (macOS, Windows) there is no such
+ * path, so the subfolder is not touched.
  * @returns What `action` returns, or `undefined` if the subfolder is gone,
- *   is not a real directory, or is nested too deeply.
+ *   is not a real directory, is nested too deeply, or there is no /proc.
  */
 function inOpenedSubfolder<T>(
   parent: string,
@@ -336,14 +333,10 @@ function inOpenedSubfolder<T>(
   depth: number,
   action: (dir: string, depth: number) => T,
 ): T | undefined {
-  if (depth > MAX_CLEANUP_DEPTH) {
+  if (depth > MAX_CLEANUP_DEPTH || !existsSync("/proc/self/fd")) {
     return undefined;
   }
   const path = join(parent, name);
-
-  if (!existsSync("/proc/self/fd")) {
-    return lstatSync(path, { throwIfNoEntry: false })?.isDirectory() ? action(path, depth) : undefined;
-  }
 
   let fd: number;
   try {
@@ -402,21 +395,23 @@ function formatSize(bytes: number): string {
 /**
  * Checks that a path is a real directory, owned by the current user and not
  * writable by anyone else.
+ * @param path - The directory to check.
+ * @param label - How to name it in errors. Defaults to `path`.
  * @returns The directory's stats.
  */
-function checkDirectory(path: string): Stats {
+function checkDirectory(path: string, label: string = path): Stats {
   const stats = lstatSync(path, { throwIfNoEntry: false });
   if (!stats?.isDirectory()) {
-    throw new Error(`Staging directory ${path} is not a directory (a symbolic link is not accepted)`);
+    throw new Error(`Staging directory ${label} is not a directory (a symbolic link is not accepted)`);
   }
 
   const uid = process.getuid?.();
   if (uid !== undefined) {
     if (stats.uid !== uid) {
-      throw new Error(`Staging directory ${path} is not owned by the current user`);
+      throw new Error(`Staging directory ${label} is not owned by the current user`);
     }
     if ((stats.mode & 0o022) !== 0) {
-      throw new Error(`Staging directory ${path} is writable by other users. Run: chmod 700 ${path}`);
+      throw new Error(`Staging directory ${label} is writable by other users. Run: chmod 700 ${label}`);
     }
   }
 

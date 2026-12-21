@@ -56,6 +56,11 @@ By default the staging directory is `mcp-file-proxy-files-<uid>` in the system t
 another folder; it must belong to you and must not be writable by other users. Files must be copied in directly: links
 and subfolders are not supported.
 
+The proxy makes the staging directory its working directory and opens files by name inside it. That way, renaming the
+directory and briefly putting a link to another folder in its place cannot make the proxy read from that folder.
+Relative paths in the configuration (`MCP_FILE_DIR` and the TLS files) are resolved against the folder the proxy was
+started in.
+
 Things to keep in mind:
 
 - **Sandboxed agents** may only be allowed to write inside their project folder. If the agent cannot copy into the
@@ -70,7 +75,8 @@ Things to keep in mind:
 
 Copies can be left behind when an upload fails or is interrupted, or when the agent never makes the upload. When the
 proxy starts, and every hour after that, it deletes files and subfolders that have been in the staging directory for
-more than 24 hours.
+more than 24 hours. Subfolders are only deleted on Linux, where the proxy can do so without following a link swapped
+in; on macOS and Windows they are left for you to remove.
 
 ### Size limit
 

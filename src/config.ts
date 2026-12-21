@@ -1,3 +1,4 @@
+import { resolve } from "node:path";
 import { defaultStagingDir } from "./staging-dir.js";
 
 export interface TlsConfig {
@@ -69,10 +70,11 @@ export function loadConfig(
 
   const acceptInsecureCerts = argv.includes("--accept-insecure-certs");
 
-  const certPath = env.MCP_CLIENT_CERT;
-  const keyPath = env.MCP_CLIENT_KEY;
+  // Made absolute now: the proxy moves into the staging directory later.
+  const certPath = absolutePath(env.MCP_CLIENT_CERT);
+  const keyPath = absolutePath(env.MCP_CLIENT_KEY);
   const keyPassphrase = env.MCP_CLIENT_KEY_PASSPHRASE;
-  const caPath = env.MCP_CA_CERT;
+  const caPath = absolutePath(env.MCP_CA_CERT);
 
   if (Boolean(certPath) !== Boolean(keyPath)) {
     throw new Error("MCP_CLIENT_CERT and MCP_CLIENT_KEY must be set together");
@@ -100,7 +102,16 @@ export function loadConfig(
     headers,
     acceptInsecureCerts,
     tls,
-    fileDir: env.MCP_FILE_DIR || defaultStagingDir(),
+    fileDir: resolve(env.MCP_FILE_DIR || defaultStagingDir()),
     maxFileBytes,
   };
+}
+
+/**
+ * Resolves a configured path against the working directory at startup.
+ * @param path - The configured path, or `undefined` (or empty) if not set.
+ * @returns The absolute path, or the value unchanged if not set.
+ */
+function absolutePath(path: string | undefined): string | undefined {
+  return path ? resolve(path) : path;
 }
