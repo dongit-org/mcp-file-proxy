@@ -8,12 +8,14 @@ import { once } from "node:events";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import {
-  DEFAULT_MAX_FILE_BYTES, STALE_FILE_AGE_MS, StagingDir, defaultStagingDir, scheduleStaleCleanup,
+  DEFAULT_MAX_FILE_BYTES, MARKER_FILE, STALE_FILE_AGE_MS, StagingDir, defaultStagingDir, scheduleStaleCleanup,
 } from "../src/staging-dir.js";
 
 const posix = process.platform !== "win32";
 // Subfolders are only cleaned up where /proc lets them be reached safely.
 const hasProc = existsSync("/proc/self/fd");
+// Where the tests start, as the proxy does: beforeEach then moves into a staging directory.
+const startDir = process.cwd();
 
 let root: string;
 let secret: string;
@@ -81,6 +83,71 @@ describe("StagingDir.open", () => {
   });
 });
 
+describe("StagingDir.open: a folder used only by the proxy", () => {
+  const savedEnv = { HOME: process.env.HOME, TMPDIR: process.env.TMPDIR };
+
+  afterEach(() => {
+    for (const [key, value] of Object.entries(savedEnv)) {
+      if (value === undefined) {
+        delete process.env[key];
+      } else {
+        process.env[key] = value;
+      }
+    }
+  });
+
+  it("marks an empty folder as its own", () => {
+    expect(readFileSync(join(staging.path, MARKER_FILE), "utf8")).toContain("staging directory of mcp-file-proxy");
+  });
+
+  it("accepts a folder it marked earlier, with files in it", () => {
+    writeFileSync(join(staging.path, "report.txt"), "x");
+
+    expect(() => StagingDir.open(staging.path)).not.toThrow();
+  });
+
+  it("refuses a folder with files in it and no marker", () => {
+    const used = join(root, "documents");
+    mkdirSync(used, { mode: 0o700 });
+    writeFileSync(join(used, "taxes.pdf"), "x");
+
+    expect(() => StagingDir.open(used)).toThrow(/is not empty \(taxes\.pdf\)/);
+    expect(existsSync(join(used, MARKER_FILE))).toBe(false);
+  });
+
+  it.runIf(posix)("refuses a marker that is a link", () => {
+    const dir = join(root, "linked-marker");
+    mkdirSync(dir, { mode: 0o700 });
+    symlinkSync(secret, join(dir, MARKER_FILE));
+
+    expect(() => StagingDir.open(dir)).toThrow("is not a regular file");
+  });
+
+  it.runIf(posix)("accepts the default folder with left-over files from an earlier version", () => {
+    process.env.TMPDIR = root;
+    mkdirSync(defaultStagingDir(), { mode: 0o700 });
+    writeFileSync(join(defaultStagingDir(), "left-over.txt"), "x");
+
+    const opened = StagingDir.open(defaultStagingDir());
+
+    expect(existsSync(join(opened.path, MARKER_FILE))).toBe(true);
+  });
+
+  it.runIf(posix)("refuses the home folder and folders containing it, even when marked", () => {
+    const home = join(root, "home");
+    mkdirSync(home, { mode: 0o700 });
+    writeFileSync(join(home, MARKER_FILE), "");
+    process.env.HOME = home;
+
+    expect(() => StagingDir.open(home)).toThrow("is or contains the home folder");
+    expect(() => StagingDir.open(root)).toThrow("is or contains the home folder");
+  });
+
+  it("refuses the folder the proxy was started in", () => {
+    expect(() => StagingDir.open(startDir)).toThrow("is or contains the folder the proxy was started in");
+  });
+});
+
 describe("StagingDir.resolveName", () => {
   it("accepts a bare file name", () => {
     expect(staging.resolveName("report.pdf")).toBe("report.pdf");
@@ -90,7 +157,7 @@ describe("StagingDir.resolveName", () => {
     expect(staging.resolveName(join(staging.path, "report.pdf"))).toBe("report.pdf");
   });
 
-  it.each(["../secret", "sub/file", "sub\\file", ".", "..", "a\0b"])("refuses %j", (value) => {
+  it.each(["../secret", "sub/file", "sub\\file", ".", "..", "a\0b", MARKER_FILE])("refuses %j", (value) => {
     expect(staging.resolveName(value)).toBeUndefined();
   });
 
@@ -325,6 +392,11 @@ describe("StagingDir.removeStale", () => {
     // Once the change time is 24 hours old: deleted.
     expect(staging.removeStale(STALE_FILE_AGE_MS, changed + STALE_FILE_AGE_MS + 60_000))
       .toEqual(["copied-with-p.txt"]);
+  });
+
+  it("never deletes its marker", () => {
+    expect(staging.removeStale(STALE_FILE_AGE_MS, later(10 * STALE_FILE_AGE_MS))).toEqual([]);
+    expect(existsSync(join(staging.path, MARKER_FILE))).toBe(true);
   });
 
   it.runIf(posix)("deletes a left-over link itself, never what it points to", () => {

@@ -56,6 +56,11 @@ By default the staging directory is `mcp-file-proxy-files-<uid>` in the system t
 another folder; it must belong to you and must not be writable by other users. Files must be copied in directly: links
 and subfolders are not supported.
 
+Because the proxy deletes what is left in the staging directory, it must be a folder used only by the proxy. The proxy
+accepts an empty folder and marks it as its own with a `.mcp-file-proxy-staging` file; after that, it accepts the
+folder whatever is in it. A folder with files in it and no marker is refused. Your home folder, the folder the proxy is
+started in (usually your project) and any folder containing either are always refused.
+
 The proxy makes the staging directory its working directory and opens files by name inside it. That way, renaming the
 directory and briefly putting a link to another folder in its place cannot make the proxy read from that folder.
 Relative paths in the configuration (`MCP_FILE_DIR` and the TLS files) are resolved against the folder the proxy was
@@ -64,8 +69,8 @@ started in.
 Things to keep in mind:
 
 - **Sandboxed agents** may only be allowed to write inside their project folder. If the agent cannot copy into the
-  staging directory, either allow it to write there or set `MCP_FILE_DIR` to a folder it may write to, such as one
-  inside the project (and add that folder to `.gitignore`).
+  staging directory, either allow it to write there or set `MCP_FILE_DIR` to a new folder it may write to, such as
+  one inside the project (and add that folder to `.gitignore`).
 - **Clients without file tools**, such as Claude Desktop, cannot copy files themselves. Put the file in the staging
   directory yourself, then ask the agent to upload it by name.
 - **Files on Windows drives under WSL** (`/mnt/c/...`) usually report permissions that the proxy refuses. Keep the

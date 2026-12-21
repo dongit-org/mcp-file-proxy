@@ -1,10 +1,24 @@
 import {
   constants, closeSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, realpathSync,
-  rmdirSync, unlinkSync,
+  rmdirSync, unlinkSync, writeFileSync,
 } from "node:fs";
 import type { Stats } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
+
+/**
+ * The file that marks a folder as a staging directory. The proxy deletes
+ * whatever is left in its staging directory, so it only uses a folder that
+ * was empty when it started using it, and marks it with this file.
+ */
+export const MARKER_FILE = ".mcp-file-proxy-staging";
+
+const MARKER_TEXT = "This folder is the staging directory of mcp-file-proxy. The proxy uploads files from\n"
+  + "here and deletes them afterwards; anything left behind is deleted after 24 hours.\n"
+  + "Do not keep anything else in this folder.\n";
+
+/** The folder the proxy was started in, before it moves into the staging directory. */
+const START_DIR = process.cwd();
 
 /**
  * The default staging directory: a per-user folder in the system temp
@@ -86,6 +100,14 @@ export class StagingDir {
    * Creates the directory (mode 0700) if it does not exist, checks it is safe
    * to use, and makes it the process's working directory.
    *
+   * Because the proxy deletes what is left in the directory, it must be a
+   * folder used only by the proxy. It is accepted if it is empty, in which
+   * case it is marked with {@link MARKER_FILE}, or if it already has that
+   * marker. The default staging directory is also accepted when it has files
+   * but no marker, as left by earlier versions. The home folder, the folder
+   * the proxy was started in, and any folder that contains either are always
+   * refused, marker or not.
+   *
    * Changing the working directory affects the whole process: resolve any
    * relative path that is used later before calling this, and do not change
    * the working directory afterwards. Only the most recently opened staging
@@ -94,7 +116,7 @@ export class StagingDir {
    * @param maxFileBytes - The largest file, in bytes, to accept.
    * @returns The staging directory.
    * @throws If the path is not a real directory owned by the current user,
-   *   or if other users can write to it.
+   *   if other users can write to it, or if it is not used only by the proxy.
    */
   static open(path: string, maxFileBytes: number = DEFAULT_MAX_FILE_BYTES): StagingDir {
     // Resolve symlinks in the parents (such as macOS's /tmp -> /private/tmp)
@@ -103,6 +125,7 @@ export class StagingDir {
     mkdirSync(absolute, { recursive: true, mode: 0o700 });
     const real = join(realpathSync(dirname(absolute)), basename(absolute));
     const checked = checkDirectory(real);
+    refuseProtected(real);
     process.chdir(real);
 
     // chdir follows the path, so confirm it landed in the directory checked.
@@ -110,6 +133,7 @@ export class StagingDir {
     if (landed.dev !== checked.dev || landed.ino !== checked.ino) {
       throw new Error(`Staging directory ${real} changed while it was being opened`);
     }
+    claimDirectory(real);
     return new StagingDir(real, landed, maxFileBytes);
   }
 
@@ -126,7 +150,7 @@ export class StagingDir {
       return dirname(full) === this.path ? this.resolveName(basename(full)) : undefined;
     }
 
-    if (value === "." || value === ".." || /[/\\\0]/.test(value)) {
+    if (value === "." || value === ".." || value === MARKER_FILE || /[/\\\0]/.test(value)) {
       return undefined;
     }
 
@@ -229,7 +253,7 @@ export class StagingDir {
     // Bare names throughout: they are looked up in the working directory.
     const removed: string[] = [];
     for (const name of readdirSync(".")) {
-      const stats = lstatSync(name, { throwIfNoEntry: false });
+      const stats = name === MARKER_FILE ? undefined : lstatSync(name, { throwIfNoEntry: false });
       if (!stats) {
         continue;
       }
@@ -390,6 +414,57 @@ function removeContents(dir: string, depth: number): void {
 function formatSize(bytes: number): string {
   const kb = bytes / 1024;
   return kb < 1024 ? `${kb.toFixed(1)} KB` : `${(kb / 1024).toFixed(1)} MB`;
+}
+
+/**
+ * Refuses a staging directory that is, or contains, the home folder or the
+ * folder the proxy was started in (usually the agent's project). Those hold
+ * the user's own files, which the proxy would upload without a copy and
+ * delete after 24 hours.
+ * @param real - The staging directory's real path.
+ */
+function refuseProtected(real: string): void {
+  for (const [what, dir] of [["home folder", homedir()], ["folder the proxy was started in", START_DIR]]) {
+    let protectedDir: string;
+    try {
+      protectedDir = realpathSync(dir);
+    } catch (_: unknown) {
+      continue; // Gone, so there is nothing in it to protect.
+    }
+    const inside = relative(real, protectedDir);
+    if (inside === "" || (!inside.startsWith("..") && !isAbsolute(inside))) {
+      throw new Error(`Staging directory ${real} is or contains the ${what} (${protectedDir}). `
+        + "The proxy deletes what is left in its staging directory: set MCP_FILE_DIR to a folder used only by it");
+    }
+  }
+}
+
+/**
+ * Makes sure the working directory (the staging directory) is used only by
+ * the proxy: marks it if it is empty, accepts it if it is already marked,
+ * and refuses it otherwise.
+ * @param real - The staging directory's real path, for messages.
+ */
+function claimDirectory(real: string): void {
+  const marker = lstatSync(MARKER_FILE, { throwIfNoEntry: false });
+  if (marker?.isFile()) {
+    return;
+  }
+  if (marker) {
+    throw new Error(`${MARKER_FILE} in staging directory ${real} is not a regular file`);
+  }
+
+  const entries = readdirSync(".");
+  const isDefault = real === join(realpathSync(dirname(defaultStagingDir())), basename(defaultStagingDir()));
+  if (entries.length > 0 && !isDefault) {
+    const shown = entries.slice(0, 3).join(", ") + (entries.length > 3 ? ", ..." : "");
+    throw new Error(`Staging directory ${real} is not empty (${shown}). The proxy deletes what is left in its `
+      + "staging directory, so it only uses a folder that is empty or that it marked as its own. Set MCP_FILE_DIR "
+      + `to a new folder, or, if this folder is used only by the proxy, create an empty file named ${MARKER_FILE} in it`);
+  }
+
+  // Exclusive, so an existing file or link is never written through.
+  writeFileSync(MARKER_FILE, MARKER_TEXT, { flag: "wx", mode: 0o600 });
 }
 
 /**
