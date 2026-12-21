@@ -182,6 +182,28 @@ describe("interceptFileArguments", () => {
       .rejects.toThrow(`is outside the staging directory. Copy it into ${TEST_DIR}`);
   });
 
+  it("gives the same answer for a path outside whether it exists or not", async () => {
+    registerToolSchema({ name: "upload", inputSchema: { properties: { file: { format: "binary" } } } });
+    const existing = join(ROOT, "secret.txt");
+    writeFileSync(existing, "secret");
+    const missing = join(ROOT, "missing.txt");
+
+    const message = async (path: string) => (await interceptFileArguments("upload", { file: path })
+      .catch((error: Error) => error.message)) as string;
+
+    expect((await message(missing)).replace(missing, "PATH")).toBe((await message(existing)).replace(existing, "PATH"));
+  });
+
+  it("passes through base64 that starts with a slash, such as JPEG data", async () => {
+    registerToolSchema({ name: "upload", inputSchema: { properties: { file: { format: "binary" } } } });
+    const jpeg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10]).toString("base64");
+    expect(jpeg.startsWith("/9j/")).toBe(true);
+
+    const result = await interceptFileArguments("upload", { file: jpeg });
+
+    expect(result.file).toBe(jpeg);
+  });
+
   it("refuses a relative path that climbs out of the staging directory", async () => {
     writeFileSync(join(ROOT, "secret.txt"), "secret");
     registerToolSchema({ name: "upload", inputSchema: { properties: { file: { format: "binary" } } } });
@@ -250,7 +272,7 @@ describe("interceptFileArguments", () => {
 
     await expect(
       interceptFileArguments("upload", { file: "/nonexistent/path.txt" }),
-    ).rejects.toThrow("is not a file in");
+    ).rejects.toThrow("is outside the staging directory");
   });
 
   it("passes through when tool has no cached file params", async () => {

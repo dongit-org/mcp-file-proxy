@@ -1,4 +1,4 @@
-import { closeSync, createReadStream, lstatSync } from "node:fs";
+import { closeSync, createReadStream } from "node:fs";
 import { isAbsolute } from "node:path";
 import { pipeline } from "node:stream/promises";
 import { text } from "node:stream/consumers";
@@ -124,18 +124,16 @@ export interface InterceptedArguments {
 }
 
 /**
- * Returns true if `value` names an existing file or directory outside the
- * staging directory, so the agent can be told to copy it in.
+ * Returns true if `value` looks like an absolute path rather than base64, so
+ * the agent can be told to copy the file into the staging directory.
+ *
+ * Decided from the value alone, never by checking the disk: the answer must
+ * not tell the agent whether a path it may not see exists. Base64 can start
+ * with "/" too (JPEG data starts with "/9j/"), but its length without line
+ * breaks is always a multiple of 4, which most paths are not.
  */
-function isPathElsewhere(value: string): boolean {
-  if (!isAbsolute(value)) {
-    return false;
-  }
-  try {
-    return lstatSync(value, { throwIfNoEntry: false }) !== undefined;
-  } catch (_: unknown) {
-    return false;
-  }
+function looksLikePath(value: string): boolean {
+  return isAbsolute(value) && !(isBase64(value) && value.replace(/[\r\n]/g, "").length % 4 === 0);
 }
 
 /**
@@ -185,7 +183,7 @@ export async function interceptFileArguments(
     } else if (staging.isInSubfolder(value)) {
       throw new Error(`Tool "${toolName}", param "${paramName}": "${value}" is in a subfolder. `
         + `Subfolders are not supported: put the file directly in ${staging.path} and give its file name.`);
-    } else if (isPathElsewhere(value)) {
+    } else if (looksLikePath(value)) {
       throw new Error(`Tool "${toolName}", param "${paramName}": "${value}" is outside the staging directory. `
         + `Copy it into ${staging.path} and give its file name.`);
     } else if (!isBase64(value)) {
