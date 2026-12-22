@@ -279,22 +279,15 @@ export class StagingDir {
   }
 
   /**
-   * Returns true if `value` names something that exists inside a subfolder
-   * of this directory, which can't be uploaded from, so the agent can be
-   * told to put the file directly in this directory instead.
+   * Returns true if `value` is a path inside a subfolder of this directory,
+   * which can't be uploaded from, so the agent can be told to put the file
+   * directly in this directory instead.
    * @param value - The value the agent supplied.
    */
   isInSubfolder(value: string): boolean {
     const target = resolve(this.path, value);
     const inside = relative(this.path, target);
-    if (inside === "" || inside.startsWith("..") || isAbsolute(inside) || !/[/\\]/.test(inside)) {
-      return false;
-    }
-    try {
-      return lstatSync(target, { throwIfNoEntry: false }) !== undefined;
-    } catch (_: unknown) {
-      return false; // Such as a long base64 value that is not a path at all.
-    }
+    return !inside.startsWith("..") && !isAbsolute(inside) && /[/\\]/.test(inside);
   }
 
   /**

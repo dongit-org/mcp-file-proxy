@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
-import { appendFileSync, mkdirSync, writeFileSync, mkdtempSync, rmSync } from "node:fs";
+import { appendFileSync, mkdirSync, writeFileSync, mkdtempSync, rmSync, symlinkSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import {
@@ -253,9 +253,28 @@ describe("interceptFileArguments", () => {
       .rejects.toThrow("is not a file in");
   });
 
+  it("does not reveal through a link in the staging directory whether a path exists", async () => {
+    mkdirSync(join(ROOT, "private"));
+    writeFileSync(join(ROOT, "private", "existing"), "x");
+    symlinkSync(join(ROOT, "private"), join(TEST_DIR, "link"), "junction");
+    registerToolSchema({ name: "upload", inputSchema: { properties: { file: { format: "binary" } } } });
+    const message = (file: string): Promise<string> => interceptFileArguments("upload", { file })
+      .then(() => "uploaded", (error: Error) => error.message);
+
+    const existing = await message("link/existing");
+
+    expect(existing).toContain("is in a subfolder");
+    expect((await message("link/missing")).replace("missing", "existing")).toBe(existing);
+  });
+
+  it("mentions the prefix when a value with a slash may be data", async () => {
+    registerToolSchema({ name: "upload", inputSchema: { properties: { file: { format: "binary" } } } });
+
+    await expect(interceptFileArguments("upload", { file: "iVBORw0KGgo/AAAA+bbbbb==" }))
+      .rejects.toThrow(`to send data, give it base64-encoded with the prefix "${BASE64_PREFIX}"`);
+  });
+
   it("tells the agent that subfolders are not supported", async () => {
-    mkdirSync(join(TEST_DIR, "photos"));
-    writeFileSync(join(TEST_DIR, "photos", "cat.jpg"), "x");
     registerToolSchema({ name: "upload", inputSchema: { properties: { file: { format: "binary" } } } });
 
     await expect(interceptFileArguments("upload", { file: "photos/cat.jpg" }))

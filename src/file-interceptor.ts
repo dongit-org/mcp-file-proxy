@@ -195,7 +195,8 @@ export async function interceptFileArguments(
       }
     } else if (staging.isInSubfolder(value)) {
       throw new Error(`Tool "${toolName}", param "${paramName}": "${shown}" is in a subfolder. `
-        + `Subfolders are not supported: put the file directly in ${staging.path} and give its file name.`);
+        + `Subfolders are not supported: put the file directly in ${staging.path} and give its file name, `
+        + `or to send data, give it base64-encoded with the prefix "${BASE64_PREFIX}".`);
     } else if (isAbsolute(value)) {
       // Not checked on disk: the answer must not tell the agent whether a
       // path it may not see exists.

@@ -189,23 +189,16 @@ describe("StagingDir.resolveName", () => {
 });
 
 describe("StagingDir.isInSubfolder", () => {
-  beforeEach(() => {
-    mkdirSync(join(staging.path, "photos"));
-    writeFileSync(join(staging.path, "photos", "cat.jpg"), "x");
-  });
-
-  it("recognises an existing file in a subfolder, relative or absolute", () => {
+  it("recognises a path in a subfolder, relative or absolute", () => {
     expect(staging.isInSubfolder("photos/cat.jpg")).toBe(true);
     expect(staging.isInSubfolder(join(staging.path, "photos", "cat.jpg"))).toBe(true);
   });
 
-  it("ignores values that name nothing in a subfolder", () => {
-    expect(staging.isInSubfolder("photos/missing.jpg")).toBe(false);
+  it("ignores values that are not a path in a subfolder", () => {
     expect(staging.isInSubfolder("cat.jpg")).toBe(false);
     expect(staging.isInSubfolder("../secret")).toBe(false);
+    expect(staging.isInSubfolder("photos/../../secret")).toBe(false);
     expect(staging.isInSubfolder(secret)).toBe(false);
-    expect(staging.isInSubfolder("iVBORw0KGgo/AAAA+bbbb==")).toBe(false);
-    expect(staging.isInSubfolder(`a/${"x".repeat(5000)}`)).toBe(false);
   });
 });
 
