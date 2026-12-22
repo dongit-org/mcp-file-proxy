@@ -1,4 +1,7 @@
-import { describe, it, expect, vi, beforeEach } from "vitest";
+import { describe, it, expect, vi, beforeEach, afterAll } from "vitest";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { tmpdir } from "node:os";
 import { clearSchemaCache } from "../src/file-interceptor.js";
 
 const mockConnect = vi.fn().mockResolvedValue(undefined);
@@ -57,10 +60,14 @@ vi.mock("../src/tls.js", () => ({
 import { createProxyServer } from "../src/proxy.js";
 import type { ProxyConfig } from "../src/config.js";
 
+const testRoot = mkdtempSync(join(tmpdir(), "mcp-file-proxy-proxy-test-"));
+afterAll(() => rmSync(testRoot, { recursive: true, force: true }));
+
 const testConfig: ProxyConfig = {
   url: "https://example.com/mcp",
   headers: {},
   acceptInsecureCerts: false,
+  fileDir: join(testRoot, "staging"),
 };
 
 const testPkg = { name: "test", version: "0.0.0" };
@@ -187,6 +194,76 @@ describe("createProxyServer", () => {
       expect(result).toEqual({
         content: [{ type: "text", text: "result" }],
       });
+    });
+
+    it("uploads a staged file and deletes it once the call succeeds", async () => {
+      const { server, staging } = await createProxyServer(testConfig, testPkg);
+      const staged = join(staging.path, "doc.pdf");
+      writeFileSync(staged, "pdf bytes");
+      await invokeHandler(server, "tools/list");
+
+      await invokeHandler(server, "tools/call", {
+        name: "test-tool",
+        arguments: { file: "doc.pdf" },
+      });
+
+      expect(mockClient.callTool).toHaveBeenCalledWith({
+        name: "test-tool",
+        arguments: { file: Buffer.from("pdf bytes").toString("base64") },
+      });
+      expect(existsSync(staged)).toBe(false);
+    });
+
+    it("keeps the staged file when the tool reports an error, so the agent can retry", async () => {
+      mockClient.callTool.mockResolvedValueOnce({
+        content: [{ type: "text", text: "failed" }],
+        isError: true,
+      });
+      const { server, staging } = await createProxyServer(testConfig, testPkg);
+      const staged = join(staging.path, "retry.pdf");
+      writeFileSync(staged, "pdf bytes");
+      await invokeHandler(server, "tools/list");
+
+      await invokeHandler(server, "tools/call", {
+        name: "test-tool",
+        arguments: { file: "retry.pdf" },
+      });
+
+      expect(existsSync(staged)).toBe(true);
+    });
+
+    it("keeps the staged file when the call to the remote fails", async () => {
+      mockClient.callTool.mockRejectedValueOnce(new Error("network down"));
+      const { server, staging } = await createProxyServer(testConfig, testPkg);
+      const staged = join(staging.path, "offline.pdf");
+      writeFileSync(staged, "pdf bytes");
+      await invokeHandler(server, "tools/list");
+
+      await expect(invokeHandler(server, "tools/call", {
+        name: "test-tool",
+        arguments: { file: "offline.pdf" },
+      })).rejects.toThrow("network down");
+
+      expect(existsSync(staged)).toBe(true);
+    });
+
+    it("returns a rejected file as an isError result the agent can act on, without calling the remote", async () => {
+      const { server, staging } = await createProxyServer(testConfig, testPkg);
+      await invokeHandler(server, "tools/list");
+
+      const result = await invokeHandler(server, "tools/call", {
+        name: "test-tool",
+        arguments: { file: "/etc/hostname" },
+      });
+
+      expect(result).toEqual({
+        content: [{
+          type: "text",
+          text: expect.stringContaining(`is outside the staging directory. Copy it into ${staging.path}`),
+        }],
+        isError: true,
+      });
+      expect(mockClient.callTool).not.toHaveBeenCalled();
     });
 
     it("passes through undefined arguments", async () => {
