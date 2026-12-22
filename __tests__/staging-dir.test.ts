@@ -159,6 +159,23 @@ describe("StagingDir.resolveName", () => {
     expect(staging.resolveName(value)).toBeUndefined();
   });
 
+  // The platform is set, not required, so this is also tested where CI runs.
+  it("refuses other drives and NTFS streams on Windows", () => {
+    const platform = vi.spyOn(process, "platform", "get").mockReturnValue("win32");
+    try {
+      expect(staging.resolveName("D:secret.txt")).toBeUndefined();
+      expect(staging.resolveName("report.pdf:hidden")).toBeUndefined();
+      expect(staging.resolveName(join(staging.path, "report.pdf:hidden"))).toBeUndefined();
+      expect(staging.resolveName(join(staging.path, "report.pdf"))).toBe("report.pdf");
+    } finally {
+      platform.mockRestore();
+    }
+  });
+
+  it.runIf(posix)("accepts a colon where it is an ordinary character", () => {
+    expect(staging.resolveName("notes 10:30.txt")).toBe("notes 10:30.txt");
+  });
+
   it("names the file an absolute path resolves to, never . or ..", () => {
     expect(staging.resolveName(`${staging.path}/x/sub/..`)).toBe("x");
     expect(staging.resolveName(`${staging.path}/x/.`)).toBe("x");

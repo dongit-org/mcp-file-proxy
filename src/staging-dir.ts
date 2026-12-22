@@ -153,6 +153,12 @@ export class StagingDir {
       return undefined;
     }
 
+    // "D:file" is relative to another drive, and "file:stream" is an NTFS
+    // stream. No Windows file name contains a colon.
+    if (process.platform === "win32" && value.includes(":")) {
+      return undefined;
+    }
+
     return value;
   }
 
