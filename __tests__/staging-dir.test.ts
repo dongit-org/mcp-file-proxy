@@ -1,6 +1,6 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import {
-  chmodSync, closeSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync,
+  chmodSync, closeSync, existsSync, linkSync, mkdirSync, mkdtempSync, openSync, readFileSync,
   renameSync, rmSync, statSync, symlinkSync, truncateSync, utimesSync, writeFileSync,
 } from "node:fs";
 import { execFileSync, spawn } from "node:child_process";
@@ -420,6 +420,23 @@ describe("StagingDir.removeStale", () => {
 
     expect(staging.removeStale(STALE_FILE_AGE_MS, later(STALE_FILE_AGE_MS - 60_000))).toEqual([]);
     expect(staging.removeStale(STALE_FILE_AGE_MS, later(STALE_FILE_AGE_MS + 60_000))).toEqual(["photos"]);
+    expect(existsSync(join(staging.path, "photos"))).toBe(false);
+  });
+
+  // On the real clock: a `now` in the future hides an age that is read too new.
+  it.runIf(hasProc)("deletes a subfolder once it is really old enough", () => {
+    mkdirSync(join(staging.path, "photos", "day1"), { recursive: true });
+    writeFileSync(join(staging.path, "photos", "day1", "cat.jpg"), "x");
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 100);
+
+    // Linux remembers the /proc/self/fd entry of a number that was used before,
+    // which would hide the problem. Taking the low numbers forces a new one.
+    const taken = Array.from({ length: 200 }, () => openSync(secret, "r"));
+    try {
+      expect(staging.removeStale(50)).toEqual(["photos"]);
+    } finally {
+      taken.forEach((fd) => closeSync(fd));
+    }
     expect(existsSync(join(staging.path, "photos"))).toBe(false);
   });
 

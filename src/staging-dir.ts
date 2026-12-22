@@ -1,6 +1,6 @@
 import {
   constants, closeSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, realpathSync,
-  rmdirSync, unlinkSync, writeFileSync,
+  rmdirSync, statSync, unlinkSync, writeFileSync,
 } from "node:fs";
 import type { Stats } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
@@ -379,7 +379,7 @@ function inOpenedSubfolder<T>(
  * old). Links are not followed.
  */
 function newestChange(dir: string, depth: number): number | undefined {
-  let newest = lstatSync(dir).ctimeMs;
+  let newest = statSync(dir).ctimeMs;
   for (const name of readdirSync(dir)) {
     const stats = lstatSync(join(dir, name), { throwIfNoEntry: false });
     if (!stats) {
