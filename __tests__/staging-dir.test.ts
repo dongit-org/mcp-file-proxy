@@ -471,6 +471,25 @@ describe("StagingDir.removeStale", () => {
     expect(readFileSync(secret, "utf8")).toBe("PRIVATE KEY");
   });
 
+  it.runIf(hasProc)("logs an entry it can't clean up and still deletes the others", () => {
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+    const locked = join(staging.path, "locked");
+    mkdirSync(locked);
+    writeFileSync(join(locked, "cat.jpg"), "x");
+    writeFileSync(join(staging.path, "a.txt"), "x");
+    writeFileSync(join(staging.path, "z.txt"), "x");
+    chmodSync(locked, 0o400); // Its files can be listed, but not checked.
+
+    try {
+      expect(staging.removeStale(STALE_FILE_AGE_MS, later(2 * STALE_FILE_AGE_MS)).sort()).toEqual(["a.txt", "z.txt"]);
+      expect(log).toHaveBeenCalledWith(`Could not clean up "locked" in ${staging.path}:`, expect.any(Error));
+    } finally {
+      chmodSync(locked, 0o700);
+      log.mockRestore();
+    }
+    expect(existsSync(join(locked, "cat.jpg"))).toBe(true);
+  });
+
   it.skipIf(hasProc)("leaves subfolders alone where /proc is missing", () => {
     mkdirSync(join(staging.path, "photos"));
     writeFileSync(join(staging.path, "photos", "cat.jpg"), "x");

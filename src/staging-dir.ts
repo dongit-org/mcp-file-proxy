@@ -249,6 +249,9 @@ export class StagingDir {
    * Subfolders are only deleted on Linux, where each one can be opened and
    * then reached through /proc/self/fd so a swap cannot redirect the delete.
    * Elsewhere they are left alone.
+   *
+   * An entry that can't be checked or deleted is logged and skipped, so it
+   * does not keep the others from being deleted.
    * @param maxAgeMs - How old an entry must be to be deleted.
    * @param now - The current time, in milliseconds since the epoch.
    * @returns The names of the deleted top-level files and subfolders.
@@ -258,21 +261,25 @@ export class StagingDir {
     // Bare names throughout: they are looked up in the working directory.
     const removed: string[] = [];
     for (const name of readdirSync(".")) {
-      const stats = name === MARKER_FILE ? undefined : lstatSync(name, { throwIfNoEntry: false });
-      if (!stats) {
-        continue;
-      }
+      try {
+        const stats = name === MARKER_FILE ? undefined : lstatSync(name, { throwIfNoEntry: false });
+        if (!stats) {
+          continue;
+        }
 
-      if (stats.isDirectory()) {
-        const newest = inOpenedSubfolder(".", name, 1, newestChange);
-        if (newest !== undefined && now - newest >= maxAgeMs) {
-          inOpenedSubfolder(".", name, 1, removeContents);
-          rmdirSync(name);
+        if (stats.isDirectory()) {
+          const newest = inOpenedSubfolder(".", name, 1, newestChange);
+          if (newest !== undefined && now - newest >= maxAgeMs) {
+            inOpenedSubfolder(".", name, 1, removeContents);
+            rmdirSync(name);
+            removed.push(name);
+          }
+        } else if (now - stats.ctimeMs >= maxAgeMs) {
+          unlinkSync(name);
           removed.push(name);
         }
-      } else if (now - stats.ctimeMs >= maxAgeMs) {
-        unlinkSync(name);
-        removed.push(name);
+      } catch (error: unknown) {
+        console.error(`Could not clean up "${name}" in ${this.path}:`, error);
       }
     }
     return removed;
