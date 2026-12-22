@@ -13,6 +13,13 @@ interface ToolSchema {
   };
 }
 
+/**
+ * The prefix that marks a value as base64 data rather than a file name. A
+ * value without it is always treated as a file name, so a file the agent
+ * forgot to copy into the staging directory is reported, not sent as data.
+ */
+export const BASE64_PREFIX = "base64:";
+
 const fileParamCache = new Map<string, Set<string>>();
 const fileNameParamCache = new Map<string, Set<string>>();
 
@@ -88,13 +95,6 @@ export function clearSchemaCache(): void {
 export function getCachedFileParams(toolName: string): Set<string> | undefined {
   return fileParamCache.get(toolName);
 }
-
-/**
- * The prefix that marks a value as base64 data rather than a file name. A
- * value without it is always treated as a file name, so a file the agent
- * forgot to copy into the staging directory is reported, not sent as data.
- */
-export const BASE64_PREFIX = "base64:";
 
 /**
  * Returns true if `value` is standard, padded base64. Line breaks are allowed;
