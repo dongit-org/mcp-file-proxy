@@ -440,27 +440,47 @@ function refuseProtected(real: string): void {
 /**
  * Makes sure the working directory (the staging directory) is used only by
  * the proxy: marks it if it is empty, accepts it if the proxy marked it on
- * an earlier start, and refuses it otherwise.
+ * an earlier start, and refuses it otherwise. Another proxy may be starting
+ * in the same directory, so the marker is looked for again if it could have
+ * appeared since the last look.
  * @param real - The staging directory's real path, for messages.
  */
 function claimDirectory(real: string): void {
-  const marker = lstatSync(MARKER_FILE, { throwIfNoEntry: false });
-  if (marker?.isFile()) {
+  if (hasMarker(real)) {
     return;
-  }
-  if (marker) {
-    throw new Error(`${MARKER_FILE} in staging directory ${real} is not a regular file`);
   }
 
   const entries = readdirSync(".");
   if (entries.length > 0) {
+    if (hasMarker(real)) {
+      return;
+    }
     const shown = entries.slice(0, 3).join(", ") + (entries.length > 3 ? ", ..." : "");
     throw new Error(`Staging directory ${real} is not empty (${shown}). The proxy deletes what is left in its `
       + "staging directory, so it only uses a new, empty folder: set MCP_FILE_DIR to one");
   }
 
-  // Exclusive, so an existing file or link is never written through.
-  writeFileSync(MARKER_FILE, MARKER_TEXT, { flag: "wx", mode: 0o600 });
+  try {
+    // Exclusive, so an existing file or link is never written through.
+    writeFileSync(MARKER_FILE, MARKER_TEXT, { flag: "wx", mode: 0o600 });
+  } catch (error: unknown) {
+    if ((error as NodeJS.ErrnoException).code !== "EEXIST" || !hasMarker(real)) {
+      throw error;
+    }
+  }
+}
+
+/**
+ * Returns true if the working directory has the proxy's marker.
+ * @param real - The staging directory's real path, for messages.
+ * @throws If the marker is not a regular file.
+ */
+function hasMarker(real: string): boolean {
+  const marker = lstatSync(MARKER_FILE, { throwIfNoEntry: false });
+  if (marker && !marker.isFile()) {
+    throw new Error(`${MARKER_FILE} in staging directory ${real} is not a regular file`);
+  }
+  return marker !== undefined;
 }
 
 /**
